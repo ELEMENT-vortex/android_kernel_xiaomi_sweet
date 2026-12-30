@@ -40,6 +40,8 @@ struct adreno_smmu_fault_info {
  * @cookie:        An opque token provided by adreno-smmu and passed
  *                 back into the callbacks
  * @get_ttbr1_cfg: Get the TTBR1 config for the GPUs context-bank
+ * @get_context_ids: Read the active stage-1 context bank and ASID assigned
+ *                 by the SMMU driver.
  * @set_ttbr0_cfg: Set the TTBR0 config for the GPUs context bank.  A
  *                 NULL config disables TTBR0 translation, otherwise
  *                 TTBR0 translation is enabled with the specified cfg
@@ -68,6 +70,7 @@ struct adreno_smmu_fault_info {
 struct adreno_smmu_priv {
     const void *cookie;
     const struct io_pgtable_cfg *(*get_ttbr1_cfg)(const void *cookie);
+    int (*get_context_ids)(const void *cookie, u8 *cbndx, u16 *asid);
     int (*set_ttbr0_cfg)(const void *cookie, const struct io_pgtable_cfg *cfg);
     void (*get_fault_info)(const void *cookie, struct adreno_smmu_fault_info *info);
     void (*set_stall)(const void *cookie, bool enabled);
