@@ -4675,6 +4675,16 @@ void ath10k_wmi_event_wow_wakeup_host(struct ath10k *ar, struct sk_buff *skb)
 
 	ath10k_dbg(ar, ATH10K_DBG_WMI, "wow wakeup host reason %s\n",
 		   wow_reason(ev.wake_reason));
+
+	/*
+	 * sweet: despierto el tiempo justo para que el paquete llegue a la
+	 * aplicación; si no, Android vuelve a dormir antes de leerlo. qcacld
+	 * daba 50 ms desde el paquete; aquí se cuenta desde antes de
+	 * descongelar los procesos, que tarda unos 100 ms.
+	 */
+	if (ath10k_vx_wow && QCA_REV_WCN3990(ar) &&
+	    ev.wake_reason != WOW_REASON_UNSPECIFIED)
+		pm_wakeup_event(ar->dev, READ_ONCE(ath10k_vx_wow_ms));
 }
 
 void ath10k_wmi_event_dcs_interference(struct ath10k *ar, struct sk_buff *skb)

@@ -1061,6 +1061,10 @@ struct ath10k {
 	} hif;
 
 	struct completion target_suspend;
+
+	/* sweet: WoW fallido, desde cuándo y cuántas veces seguidas */
+	time64_t vx_wow_fallo;
+	unsigned int vx_wow_fallos;
 	struct completion driver_recovery;
 
 	const struct ath10k_hw_regs *regs;
@@ -1335,6 +1339,10 @@ static inline bool ath10k_peer_stats_enabled(struct ath10k *ar)
 
 extern unsigned int ath10k_frame_mode;
 extern unsigned long ath10k_coredump_mask;
+extern bool ath10k_vx_pais;
+extern char *ath10k_vx_mac;
+extern bool ath10k_vx_wow;
+extern unsigned int ath10k_vx_wow_ms;
 
 void ath10k_core_napi_sync_disable(struct ath10k *ar);
 void ath10k_core_napi_enable(struct ath10k *ar);

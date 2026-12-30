@@ -85,6 +85,8 @@ struct ath_regulatory {
 	u16 current_rd;
 	int16_t power_limit;
 	struct reg_dmn_pair_mapping *regpair;
+	/* sweet: manda la tabla de cfg80211 (ver ath_regd_init_cfg80211) */
+	bool follow_cfg80211;
 };
 
 enum ath_crypt_caps {

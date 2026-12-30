@@ -50,6 +50,19 @@ module_param_named(cryptmode, ath10k_cryptmode_param, uint, 0644);
 module_param(uart_print, bool, 0644);
 module_param(skip_otp, bool, 0644);
 module_param(fw_diag_log, bool, 0644);
+/* sweet: se leen al registrar el WiFi (al cargar ath10k_snoc) */
+bool ath10k_vx_pais = true;
+module_param_named(vx_pais, ath10k_vx_pais, bool, 0644);
+MODULE_PARM_DESC(vx_pais, "WCN3990: país de regulatory.db en vez del de la EEPROM");
+char *ath10k_vx_mac;
+module_param_named(vx_mac, ath10k_vx_mac, charp, 0600);
+MODULE_PARM_DESC(vx_mac, "MAC de fábrica si el firmware no da ninguna");
+bool ath10k_vx_wow = true;
+module_param_named(vx_wow, ath10k_vx_wow, bool, 0644);
+MODULE_PARM_DESC(vx_wow, "WCN3990: el tráfico para el teléfono lo despierta, como en el 4.14");
+unsigned int ath10k_vx_wow_ms = 300;
+module_param_named(vx_wow_ms, ath10k_vx_wow_ms, uint, 0644);
+MODULE_PARM_DESC(vx_wow_ms, "WCN3990: ms despierto tras cada aviso del WiFi");
 module_param_named(frame_mode, ath10k_frame_mode, uint, 0644);
 module_param_named(coredump_mask, ath10k_coredump_mask, ulong, 0444);
 
@@ -2497,13 +2510,30 @@ static void ath10k_core_recovery_check_work(struct work_struct *work)
 	struct ath10k *ar = container_of(work, struct ath10k, recovery_check_work);
 	long time_left;
 
+	/*
+	 * sweet: con el WiFi apagado (o si falló al volver) no hay nada que
+	 * recuperar: el próximo encendido parte de cero. Contarlo como fallo
+	 * dejaba el driver en WEDGED sin nadie que lo parase, y el WiFi muerto
+	 * hasta reiniciar el teléfono.
+	 */
+	if (READ_ONCE(ar->state) == ATH10K_STATE_OFF) {
+		atomic_set(&ar->fail_cont_count, 0);
+		atomic_set(&ar->pending_recovery, 0);
+		return;
+	}
+
 	/* Sometimes the recovery will fail and then the next all recovery fail,
 	 * so avoid infinite recovery.
 	 */
 	if (atomic_read(&ar->fail_cont_count) >= ATH10K_RECOVERY_MAX_FAIL_COUNT) {
 		ath10k_err(ar, "consecutive fail %d times, will shutdown driver!",
 			   atomic_read(&ar->fail_cont_count));
-		ar->state = ATH10K_STATE_WEDGED;
+		/* solo si el núcleo está en marcha: ath10k_stop() lo parará */
+		mutex_lock(&ar->conf_mutex);
+		if (ar->state == ATH10K_STATE_ON ||
+		    ar->state == ATH10K_STATE_RESTARTED)
+			ar->state = ATH10K_STATE_WEDGED;
+		mutex_unlock(&ar->conf_mutex);
 		return;
 	}
 

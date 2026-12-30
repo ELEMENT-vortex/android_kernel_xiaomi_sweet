@@ -538,6 +538,23 @@ void ath_reg_notifier_apply(struct wiphy *wiphy,
 	case NL80211_REGDOM_SET_BY_DRIVER:
 		break;
 	case NL80211_REGDOM_SET_BY_USER:
+		if (reg->follow_cfg80211) {
+			/* El firmware recibe el dominio del país pedido */
+			if (__ath_reg_dyn_country(wiphy, reg, request))
+				memcpy(reg, &common->reg_world_copy,
+				       sizeof(struct ath_regulatory));
+			/*
+			 * Con país puesto, el que anuncie cada router no
+			 * cuenta: muchos baratos dicen CN o US.
+			 */
+			if (ath_is_world_regd(reg))
+				wiphy->regulatory_flags &=
+					~REGULATORY_COUNTRY_IE_IGNORE;
+			else
+				wiphy->regulatory_flags |=
+					REGULATORY_COUNTRY_IE_IGNORE;
+			break;
+		}
 		if (ath_reg_dyn_country_user_allow(reg))
 			ath_reg_dyn_country(wiphy, reg, request);
 		break;
@@ -777,6 +794,38 @@ ath_regd_init(struct ath_regulatory *reg,
 	return 0;
 }
 EXPORT_SYMBOL(ath_regd_init);
+
+/**
+ * ath_regd_init_cfg80211 - sweet: dominio mundial, con las reglas de cfg80211
+ *
+ * La EEPROM del WCN3990 del sweet dice «CN» aunque el teléfono sea el global
+ * (el driver de Qualcomm ni la mira: usa el país que le da Android). Con
+ * ath_regd_init() eso deja unas reglas propias, con todo 5 GHz en pasivo, que
+ * ningún país puesto después puede abrir. Aquí no se tocan los canales: los
+ * gobierna regulatory.db, y al fijar un país se cambia también el dominio que
+ * se envía al firmware.
+ */
+int ath_regd_init_cfg80211(struct ath_regulatory *reg, struct wiphy *wiphy,
+			   void (*reg_notifier)(struct wiphy *wiphy,
+						struct regulatory_request *request))
+{
+	struct ath_common *common = container_of(reg, struct ath_common,
+						 regulatory);
+	int r;
+
+	reg->current_rd = WOR0_WORLD;
+	reg->follow_cfg80211 = true;
+
+	r = __ath_regd_init(reg);
+	if (r)
+		return r;
+
+	memcpy(&common->reg_world_copy, reg, sizeof(struct ath_regulatory));
+	wiphy->reg_notifier = reg_notifier;
+
+	return 0;
+}
+EXPORT_SYMBOL(ath_regd_init_cfg80211);
 
 u32 ath_regd_get_band_ctl(struct ath_regulatory *reg,
 			  enum nl80211_band band)

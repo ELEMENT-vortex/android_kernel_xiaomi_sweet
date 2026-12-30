@@ -324,9 +324,11 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
 	if (ret)
 		return ret;
 
-	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
-	if (time_left == 0)
-		return -ETIMEDOUT;
+	if (cmd != DISABLE_KEY) {
+		time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
+		if (time_left == 0)
+			return -ETIMEDOUT;
+	}
 
 	return 0;
 }
@@ -5196,6 +5198,9 @@ static int ath10k_start(struct ieee80211_hw *hw)
 	switch (ar->state) {
 	case ATH10K_STATE_OFF:
 		ar->state = ATH10K_STATE_ON;
+		/* sweet: los fallos de antes no cuentan para este encendido */
+		atomic_set(&ar->fail_cont_count, 0);
+		atomic_set(&ar->pending_recovery, 0);
 		break;
 	case ATH10K_STATE_RESTARTING:
 		ar->state = ATH10K_STATE_RESTARTED;
@@ -5203,9 +5208,17 @@ static int ath10k_start(struct ieee80211_hw *hw)
 	case ATH10K_STATE_ON:
 	case ATH10K_STATE_RESTARTED:
 	case ATH10K_STATE_WEDGED:
-		WARN_ON(1);
-		ret = -EINVAL;
-		goto err;
+		/*
+		 * sweet: mac80211 lo da por parado y aquí sigue en marcha. Antes
+		 * se rechazaba siempre, con un volcado por intento (~40/s) hasta
+		 * reiniciar: se para y se enciende de nuevo.
+		 */
+		WARN_ON_ONCE(1);
+		ath10k_halt(ar);
+		ar->state = ATH10K_STATE_ON;
+		atomic_set(&ar->fail_cont_count, 0);
+		atomic_set(&ar->pending_recovery, 0);
+		break;
 	case ATH10K_STATE_UTF:
 		ret = -EBUSY;
 		goto err;
@@ -9998,6 +10011,11 @@ int ath10k_mac_register(struct ath10k *ar)
 	void *channels;
 	int ret;
 
+	/* sweet: la de fábrica, que vx_wifi618 saca de donde la deja la ROM */
+	if (!is_valid_ether_addr(ar->mac_addr) && ath10k_vx_mac &&
+	    !mac_pton(ath10k_vx_mac, ar->mac_addr))
+		ath10k_warn(ar, "vx_mac no es una MAC\n");
+
 	if (!is_valid_ether_addr(ar->mac_addr)) {
 		ath10k_warn(ar, "invalid MAC address; choosing random\n");
 		eth_random_addr(ar->mac_addr);
@@ -10302,8 +10320,13 @@ int ath10k_mac_register(struct ath10k *ar)
 	if (!ar->hw_params.hw_ops->set_coverage_class)
 		ar->ops->set_coverage_class = NULL;
 
-	ret = ath_regd_init(&ar->ath_common.regulatory, ar->hw->wiphy,
-			    ath10k_reg_notifier);
+	if (ath10k_vx_pais && QCA_REV_WCN3990(ar))
+		ret = ath_regd_init_cfg80211(&ar->ath_common.regulatory,
+					     ar->hw->wiphy,
+					     ath10k_reg_notifier);
+	else
+		ret = ath_regd_init(&ar->ath_common.regulatory, ar->hw->wiphy,
+				    ath10k_reg_notifier);
 	if (ret) {
 		ath10k_err(ar, "failed to initialise regulatory: %i\n", ret);
 		goto err_dfs_detector_exit;

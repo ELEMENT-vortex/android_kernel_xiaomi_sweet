@@ -828,10 +828,19 @@ static void ath10k_snoc_hif_get_default_pipe(struct ath10k *ar,
 						 ul_pipe, dl_pipe);
 }
 
+/*
+ * sweet: se anota si están activas. Con el estado deducido de RECOVERY y
+ * CRASH_FLUSH, si el módem caía con el WiFi apagado el siguiente encendido no
+ * las activaba y ya no volvían hasta reiniciar el teléfono.
+ */
 static inline void ath10k_snoc_irq_disable(struct ath10k *ar)
 {
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 	int id;
+
+	if (!ar_snoc->irqs_on)
+		return;
+	ar_snoc->irqs_on = false;
 
 	for (id = 0; id < CE_COUNT_MAX; id++)
 		disable_irq(ar_snoc->ce_irqs[id].irq_line);
@@ -841,6 +850,10 @@ static inline void ath10k_snoc_irq_enable(struct ath10k *ar)
 {
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 	int id;
+
+	if (ar_snoc->irqs_on)
+		return;
+	ar_snoc->irqs_on = true;
 
 	for (id = 0; id < CE_COUNT_MAX; id++)
 		enable_irq(ar_snoc->ce_irqs[id].irq_line);
@@ -940,8 +953,7 @@ static int ath10k_snoc_hif_start(struct ath10k *ar)
 	netif_threaded_enable(ar->napi_dev);
 	ath10k_core_napi_enable(ar);
 	/* IRQs are left enabled when we restart due to a firmware crash */
-	if (!test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
-		ath10k_snoc_irq_enable(ar);
+	ath10k_snoc_irq_enable(ar);
 	ath10k_snoc_rx_post(ar);
 
 	clear_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);

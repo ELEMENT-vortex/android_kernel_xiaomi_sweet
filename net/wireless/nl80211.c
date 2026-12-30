@@ -10915,9 +10915,18 @@ nl80211_check_scan_flags(struct wiphy *wiphy, struct wireless_dev *wdev,
 	if (*flags & NL80211_SCAN_FLAG_RANDOM_ADDR) {
 		int err;
 
+		/*
+		 * sweet: el WiFi de Android 17 pide todos los escaneos con MAC
+		 * aleatoria sin mirar si el driver la anuncia. ath10k (WCN3990)
+		 * no la anuncia y el escaneo se rechazaba con -EOPNOTSUPP: no
+		 * salía ninguna red. Se escanea con la MAC real.
+		 */
 		if (!(wiphy->features & randomness_flag) ||
-		    (wdev && wdev->connected))
-			return -EOPNOTSUPP;
+		    (wdev && wdev->connected)) {
+			*flags &= ~NL80211_SCAN_FLAG_RANDOM_ADDR;
+			pr_info_once("nl80211: escaneo sin MAC aleatoria (el driver no la soporta)\n");
+			return 0;
+		}
 
 		err = nl80211_parse_random_mac(attrs, mac_addr, mac_addr_mask);
 		if (err)

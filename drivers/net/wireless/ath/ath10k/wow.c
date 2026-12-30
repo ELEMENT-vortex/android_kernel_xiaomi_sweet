@@ -7,6 +7,8 @@
 
 #include "mac.h"
 
+#include <linux/if_arp.h>
+#include <net/addrconf.h>
 #include <net/mac80211.h>
 #include "hif.h"
 #include "core.h"
@@ -263,6 +265,159 @@ static int ath10k_wmi_pno_check(struct ath10k *ar, u32 vdev_id,
 	return ret;
 }
 
+/*
+ * sweet: los filtros que ponía qcacld por su cuenta en el 4.14. Los vendors
+ * del sweet solo piden wowlan_triggers=magic_pkt, así que con el WiFi conectado
+ * y el teléfono dormido no despertaba ningún mensaje: las notificaciones
+ * llegaban al encender la pantalla y el router podía echarlo por no contestar.
+ *
+ * Aquí el firmware no responde ARP ni NS por nosotros (en qcacld sí): se
+ * despierta solo con los que preguntan por una dirección del teléfono.
+ */
+#define VX_WOW_MAX_NS	8
+#define VX_WOW_MAX_PATTERNS	(1 + IEEE80211_BSS_ARP_ADDR_LIST_LEN + VX_WOW_MAX_NS)
+
+struct vx_wow_pattern {
+	/* ath10k_wow_convert_8023_to_80211() lee siempre ETH_HLEN octetos */
+	u8 pattern[ETH_HLEN + sizeof(struct arphdr) + 2 * (ETH_ALEN + 4)];
+	u8 mask[ETH_HLEN + sizeof(struct arphdr) + 2 * (ETH_ALEN + 4)];
+	int len;
+	int offset;
+};
+
+static void vx_wow_fill_da(struct vx_wow_pattern *p, const u8 *da)
+{
+	memset(p, 0, sizeof(*p));
+	memcpy(p->pattern, da, ETH_ALEN);
+	memset(p->mask, 0xff, ETH_ALEN);
+	p->len = ETH_ALEN;
+}
+
+static void vx_wow_fill_arp(struct vx_wow_pattern *p, __be32 ip)
+{
+	const int tipo = offsetof(struct ethhdr, h_proto);
+	/* dirección por la que se pregunta: tras las dos MAC y la IP de origen */
+	const int tip = ETH_HLEN + sizeof(struct arphdr) + 2 * ETH_ALEN + 4 - tipo;
+
+	memset(p, 0, sizeof(*p));
+	p->offset = tipo;
+	put_unaligned_be16(ETH_P_ARP, p->pattern);
+	memset(p->mask, 0xff, 2);
+	memcpy(p->pattern + tip, &ip, sizeof(ip));
+	memset(p->mask + tip, 0xff, sizeof(ip));
+	p->len = tip + sizeof(ip);
+}
+
+static int vx_wow_add(struct ath10k_vif *arvif, int *id,
+		      const struct vx_wow_pattern *p)
+{
+	struct ath10k *ar = arvif->ar;
+	u8 pattern[WOW_MAX_PATTERN_SIZE] = {};
+	u8 mask[WOW_MAX_PATTERN_SIZE] = {};
+	struct cfg80211_pkt_pattern old = {
+		.pattern = p->pattern,
+		.mask = p->mask,
+		.pattern_len = p->len,
+		.pkt_offset = p->offset,
+	};
+	struct cfg80211_pkt_pattern new = {
+		.pattern = pattern,
+		.mask = mask,
+	};
+	int ret;
+
+	if (ar->wmi.rx_decap_mode == ATH10K_HW_TXRX_NATIVE_WIFI)
+		ath10k_wow_convert_8023_to_80211(&new, &old);
+	else
+		new = old;
+
+	ret = ath10k_wmi_wow_add_pattern(ar, arvif->vdev_id, *id, new.pattern,
+					 new.mask, new.pattern_len,
+					 new.pkt_offset);
+	if (!ret)
+		(*id)++;
+	return ret;
+}
+
+/* Últimos 3 octetos (grupo «solicited-node») de cada IPv6 de la interfaz */
+static int vx_wow_ns_groups(struct ieee80211_vif *vif, u8 grupo[][3])
+{
+	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
+	struct inet6_ifaddr *ifa;
+	struct inet6_dev *idev;
+	int i, n = 0;
+
+	if (!IS_ENABLED(CONFIG_IPV6) || !wdev || !wdev->netdev)
+		return 0;
+
+	idev = in6_dev_get(wdev->netdev);
+	if (!idev)
+		return 0;
+
+	read_lock_bh(&idev->lock);
+	list_for_each_entry(ifa, &idev->addr_list, if_list) {
+		const u8 *fin = &ifa->addr.s6_addr[13];
+
+		for (i = 0; i < n; i++)
+			if (!memcmp(grupo[i], fin, 3))
+				break;
+		if (i < n)
+			continue;
+		memcpy(grupo[n++], fin, 3);
+		if (n == VX_WOW_MAX_NS)
+			break;
+	}
+	read_unlock_bh(&idev->lock);
+	in6_dev_put(idev);
+	return n;
+}
+
+static int vx_wow_sta_defaults(struct ath10k_vif *arvif, int *id,
+			       unsigned long *wow_mask)
+{
+	struct ieee80211_vif *vif = arvif->vif;
+	u8 grupo[VX_WOW_MAX_NS][3];
+	struct vx_wow_pattern p;
+	int i, n, ret;
+
+	if (!ath10k_vx_wow || !QCA_REV_WCN3990(arvif->ar) || !vif->cfg.assoc)
+		return 0;
+
+	/* perder la red también despierta: Android la busca o pasa a los datos */
+	__set_bit(WOW_DEAUTH_RECVD_EVENT, wow_mask);
+	__set_bit(WOW_DISASSOC_RECVD_EVENT, wow_mask);
+	__set_bit(WOW_BMISS_EVENT, wow_mask);
+	__set_bit(WOW_CSA_IE_EVENT, wow_mask);
+	__set_bit(WOW_PATTERN_MATCH_EVENT, wow_mask);
+
+	/* todo lo dirigido al teléfono, también el cambio de clave del router */
+	vx_wow_fill_da(&p, vif->addr);
+	ret = vx_wow_add(arvif, id, &p);
+	if (ret)
+		return ret;
+
+	n = min(vif->cfg.arp_addr_cnt, IEEE80211_BSS_ARP_ADDR_LIST_LEN);
+	for (i = 0; i < n; i++) {
+		vx_wow_fill_arp(&p, vif->cfg.arp_addr_list[i]);
+		ret = vx_wow_add(arvif, id, &p);
+		if (ret)
+			return ret;
+	}
+
+	n = vx_wow_ns_groups(vif, grupo);
+	for (i = 0; i < n; i++) {
+		const u8 da[ETH_ALEN] = { 0x33, 0x33, 0xff, grupo[i][0],
+					  grupo[i][1], grupo[i][2] };
+
+		vx_wow_fill_da(&p, da);
+		ret = vx_wow_add(arvif, id, &p);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 				      struct cfg80211_wowlan *wowlan)
 {
@@ -315,6 +470,13 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 			}
 
 			kfree(pno);
+		}
+
+		ret = vx_wow_sta_defaults(arvif, &pattern_id, &wow_mask);
+		if (ret) {
+			ath10k_warn(ar, "failed to add default patterns to vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+			return ret;
 		}
 		break;
 	default:
@@ -495,6 +657,64 @@ static int ath10k_wow_wakeup(struct ath10k *ar)
 	return 0;
 }
 
+/*
+ * sweet: el firmware del WCN3990 se cae si se activa WoW con tramas sin
+ * enviar (wlan_wow_enhance.c:wow_enable_cmd_handler). Corre dentro del módem,
+ * así que se lleva la señal, y con los procesos congelados nadie lo levanta:
+ * el teléfono se quedaba 40 s sin responder. Mejor no dormir esta vez.
+ */
+#define VX_WOW_TX_HZ		(2 * HZ)
+#define VX_WOW_INSISTE_S	60
+#define VX_WOW_INSISTE_N	3
+
+static bool vx_wow_tx_vacia(struct ath10k *ar)
+{
+	bool vacia;
+
+	spin_lock_bh(&ar->htt.tx_lock);
+	vacia = !ar->htt.num_pending_tx;
+	spin_unlock_bh(&ar->htt.tx_lock);
+
+	return vacia;
+}
+
+static int vx_wow_espera_tx(struct ath10k *ar)
+{
+	if (!QCA_REV_WCN3990(ar) ||
+	    wait_event_timeout(ar->htt.empty_tx_wq, vx_wow_tx_vacia(ar),
+			       VX_WOW_TX_HZ))
+		return 0;
+
+	ath10k_warn(ar, "sweet: %d tramas sin enviar, no se duerme todavía\n",
+		    ar->htt.num_pending_tx);
+	return -EBUSY;
+}
+
+/*
+ * Lo que entiende mac80211: 0, dormido; negativo, «ahora no» y Android vuelve
+ * a probar; 1, desconectar el WiFi y dormir sin él. Se insiste un minuto antes
+ * de desconectar, para que un fallo fijo no deje el teléfono despierto.
+ */
+static int vx_wow_resultado(struct ath10k *ar, int ret)
+{
+	time64_t ahora = ktime_get_seconds();
+
+	if (ret >= 0 || !QCA_REV_WCN3990(ar)) {
+		ar->vx_wow_fallos = 0;
+		return ret ? 1 : 0;
+	}
+
+	if (!ar->vx_wow_fallos++)
+		ar->vx_wow_fallo = ahora;
+
+	if (ar->vx_wow_fallos <= VX_WOW_INSISTE_N ||
+	    ahora - ar->vx_wow_fallo < VX_WOW_INSISTE_S)
+		return -EBUSY;
+
+	ar->vx_wow_fallos = 0;
+	return 1;
+}
+
 int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
@@ -508,6 +728,10 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 		ret = 1;
 		goto exit;
 	}
+
+	ret = vx_wow_espera_tx(ar);
+	if (ret)
+		goto exit;
 
 	ret =  ath10k_wow_cleanup(ar);
 	if (ret) {
@@ -546,8 +770,9 @@ cleanup:
 	ath10k_wow_cleanup(ar);
 
 exit:
+	ret = vx_wow_resultado(ar, ret);
 	mutex_unlock(&ar->conf_mutex);
-	return ret ? 1 : 0;
+	return ret;
 }
 
 void ath10k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
@@ -634,9 +859,28 @@ int ath10k_wow_init(struct ath10k *ar)
 	}
 
 	ar->wow.wowlan_support.n_patterns = ar->wow.max_num_patterns;
+	/* sweet: sitio para los filtros de vx_wow_sta_defaults() */
+	if (QCA_REV_WCN3990(ar))
+		ar->wow.wowlan_support.n_patterns -= VX_WOW_MAX_PATTERNS;
 	ar->hw->wiphy->wowlan = &ar->wow.wowlan_support;
 
 	device_set_wakeup_capable(ar->dev, true);
+
+	/*
+	 * sweet: sin wowlan_triggers en la ROM, cfg80211 desconecta el WiFi en
+	 * cada suspensión. Se parte de lo mismo que piden los vendors del sweet;
+	 * lo cambia wpa_supplicant y lo libera cfg80211.
+	 */
+	if (ath10k_vx_wow && QCA_REV_WCN3990(ar) &&
+	    !ar->hw->wiphy->wowlan_config) {
+		struct cfg80211_wowlan *cfg = kzalloc(sizeof(*cfg), GFP_KERNEL);
+
+		if (cfg) {
+			cfg->magic_pkt = true;
+			ar->hw->wiphy->wowlan_config = cfg;
+			device_set_wakeup_enable(ar->dev, true);
+		}
+	}
 
 	return 0;
 }

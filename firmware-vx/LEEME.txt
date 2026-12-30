@@ -1,0 +1,5 @@
+regulatory.db y regulatory.db.p7s: tabla de países del WiFi (wireless-regdb
+2026.05.30, licencia ISC), sin modificar, tal como la firma su mantenedor
+(clave «wens», que ya está en net/wireless/certs). Van dentro del kernel con
+CONFIG_EXTRA_FIRMWARE porque cfg80211 la pide antes de que exista /vendor.
+Para actualizarla: cambiar los dos ficheros por los de una versión nueva.

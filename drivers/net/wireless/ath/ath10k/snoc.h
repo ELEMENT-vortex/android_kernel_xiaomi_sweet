@@ -84,6 +84,7 @@ struct ath10k_snoc {
 	bool xo_cal_supported;
 	u32 xo_cal_data;
 	DECLARE_BITMAP(pending_ce_irqs, CE_COUNT_MAX);
+	bool irqs_on;	/* con conf_mutex */
 };
 
 static inline struct ath10k_snoc *ath10k_snoc_priv(struct ath10k *ar)

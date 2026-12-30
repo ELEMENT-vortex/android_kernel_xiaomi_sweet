@@ -264,6 +264,9 @@ u16 ath_regd_find_country_by_name(char *alpha2);
 int ath_regd_init(struct ath_regulatory *reg, struct wiphy *wiphy,
 		  void (*reg_notifier)(struct wiphy *wiphy,
 				       struct regulatory_request *request));
+int ath_regd_init_cfg80211(struct ath_regulatory *reg, struct wiphy *wiphy,
+			   void (*reg_notifier)(struct wiphy *wiphy,
+						struct regulatory_request *request));
 u32 ath_regd_get_band_ctl(struct ath_regulatory *reg,
 			  enum nl80211_band band);
 void ath_reg_notifier_apply(struct wiphy *wiphy,

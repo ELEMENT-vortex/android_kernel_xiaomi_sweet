@@ -511,4 +511,20 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+config VORTEX_BTPOWER
+	tristate "sweet: /dev/btpower para la HAL QTI (WCN3990)"
+	depends on OF && REGULATOR
+	help
+	  Enciende los reguladores del WCN3990 con los ioctls de
+	  bluetooth-power.c de msm-4.14 (BT_CMD_PWR_CTRL), como espera
+	  android.hardware.bluetooth@1.0-service-qti.
+
+config VORTEX_BTPOWER_RUST
+	bool "sweet: /dev/btpower escrito en Rust"
+	depends on VORTEX_BTPOWER && RUST
+	default y
+	help
+	  Usa vx_btpower_rust.rs en lugar de vx_btpower.c. Misma interfaz:
+	  /dev/btpower, los mismos ioctls y las mismas propiedades del DT.
+
 endmenu
