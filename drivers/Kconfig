@@ -251,4 +251,48 @@ source "drivers/hte/Kconfig"
 
 source "drivers/cdx/Kconfig"
 
+menu "Redmi Note 10 Pro (sweet)"
+
+config SWEET_BOOT_SERVICES
+	bool "Boot services for ROMs with an msm-4.14 vendor"
+	depends on SECURITY_SELINUX && DEVTMPFS && BINFMT_SCRIPT
+	help
+	  Runs the scripts that adapt the msm-4.14 vendor image of the ROMs to
+	  this kernel (audio, camera, mobile data, Wi-Fi...). They travel in the
+	  boot ramdisk and init starts them. It adds the SELinux rules they need;
+	  it does not give root to apps or to the shell.
+
+config VORTEX_SMBX
+	tristate "Cargador SMB5 de la PM6150 (qcom_smbx con control térmico)"
+	depends on POWER_SUPPLY && SPMI
+	help
+	  Driver de carga de sweet.
+
+config VORTEX_LN8000
+	bool "Bomba de carga LN8000 de sweet (33 W, QC3)"
+	depends on VORTEX_SMBX = y && I2C = y && BATTERY_QCOM_QG
+	help
+	  Carga directa 2:1 con cargadores QC3. Parada hasta que se escribe 1 en
+	  /sys/module/vx_ln8000/parameters/vx_activo.
+
+config VORTEX_RQSTATS
+	tristate "rq-stats/def_timer_ms para msm_irqbalance"
+	help
+	  Nodo que msm_irqbalance del vendor (4.14) espera en cpu0/rq-stats.
+
+config VORTEX_QCOM_FLASH
+	tristate "Flash LED de la PM6150L (leds-qcom-flash de mainline)"
+	depends on LEDS_CLASS_FLASH && SPMI
+	help
+	  CONFIG_LEDS_QCOM_FLASH no está en el GKI; copia con el nombre vx_qcom_flash.
+
+config VORTEX_AW8624
+	tristate "Motor de vibración Awinic AW8624"
+	depends on I2C && INPUT
+	help
+	  Pide aw8624_haptic.bin y aw8624_rtp.bin por uevent: ueventd los sirve
+	  desde /vendor/firmware, como en el 4.14.
+
+endmenu
+
 endmenu

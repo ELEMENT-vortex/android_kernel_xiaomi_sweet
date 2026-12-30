@@ -190,6 +190,21 @@ config INPUT_PCSPKR
 	  To compile this driver as a module, choose M here: the
 	  module will be called pcspkr.
 
+config VORTEX_FORTSENSE
+	tristate "sweet: lector de huellas Fortsense (fs_tee de sweet)"
+	depends on OF && GPIOLIB
+	help
+	  Driver fs_tee de LineageOS para sm6150: /dev/fortsense_fp, GPIO de
+	  reset e IRQ y regulador. El sensor lo maneja la TA fsswe en QSEE.
+
+config VORTEX_FPC1020
+	tristate "sweet: lector de huellas FPC (fpc1020_tee de sweet)"
+	depends on OF && GPIOLIB
+	help
+	  Driver fpc1020_tee de LineageOS para sm6150: GPIO de reset e IRQ,
+	  regulador y la interfaz sysfs que usa la HAL de FPC. El sensor lo
+	  maneja la TA en TrustZone.
+
 config INPUT_PM8941_PWRKEY
 	tristate "Qualcomm PM8941 power key support"
 	depends on MFD_SPMI_PMIC

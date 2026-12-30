@@ -310,6 +310,14 @@ config QCOM_FASTRPC
 	  applications DSP processor. Say M if you want to enable this
 	  module.
 
+config VORTEX_FASTRPC_LEGACY
+	bool "sweet: ABI adsprpc de msm-4.14 (/dev/adsprpc-smd) en FastRPC"
+	depends on QCOM_FASTRPC
+	help
+	  Crea /dev/<dominio>rpc-smd con los ioctl del driver adsprpc de los
+	  kernels msm-4.14, traducidos a este driver, para la libadsprpc.so
+	  de vendors antiguos (sensores y audio en el ADSP).
+
 config SGI_GRU
 	tristate "SGI GRU driver"
 	depends on X86_UV && SMP
@@ -687,4 +695,11 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
+config VORTEX_ION
+	bool "sweet: /dev/ion compatibility for msm-4.14 userspace"
+	depends on DMABUF_HEAPS_SYSTEM && DMA_CMA
+	help
+	  Legacy ION ioctls (ALLOC/HEAP_QUERY) on top of dma-buf heaps and CMA,
+	  for vendor blobs built for msm-4.14 kernels.
+
 endmenu
