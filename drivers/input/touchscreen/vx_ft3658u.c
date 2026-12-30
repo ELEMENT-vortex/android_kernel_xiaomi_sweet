@@ -357,22 +357,25 @@ static void ft_state_work(struct work_struct *work)
 static void ft_charger_work(struct work_struct *work)
 {
 	struct ft_ts *ts = container_of(work, struct ft_ts, charger_work);
-	union power_supply_propval val;
 	struct power_supply *psy = power_supply_get_by_name("battery");
-	int error;
+	union power_supply_propval val;
+	bool charging = false;
 
-	if (!psy)
-		return;
-	error = power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS, &val);
-	power_supply_put(psy);
-	if (error)
-		return;
+	if (psy) {
+		if (!power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS, &val))
+			charging = val.intval == POWER_SUPPLY_STATUS_CHARGING ||
+				   val.intval == POWER_SUPPLY_STATUS_FULL;
+		power_supply_put(psy);
+	}
 
+	/*
+	 * Always write it, even if the battery does not answer yet: some
+	 * replacement panels do not start scanning after a reset until this
+	 * register is written. The value does not matter to them.
+	 */
 	mutex_lock(&ts->lock);
 	if (ts->state == FT_ACTIVE)
-		regmap_write(ts->regmap, FT_REG_CHARGER,
-			     val.intval == POWER_SUPPLY_STATUS_CHARGING ||
-			     val.intval == POWER_SUPPLY_STATUS_FULL);
+		regmap_write(ts->regmap, FT_REG_CHARGER, charging);
 	mutex_unlock(&ts->lock);
 }
 
