@@ -65,6 +65,11 @@ static const struct sweet_rule sweet_rules[] = {
 	/* sysfs nodes with their own label on 4.14 and a generic one here */
 	{ "hal_health_default", "sysfs", "file", "read open getattr" },
 	{ "hal_health_default", "sysfs", "dir", "read open search getattr" },
+	/* charging while powered off: without this it powers off after 10 s */
+	{ "charger_vendor", "sysfs", "file", "read open getattr" },
+	{ "charger_vendor", "sysfs", "dir", "read open search getattr" },
+	{ "charger", "sysfs", "file", "read open getattr" },
+	{ "charger", "sysfs", "dir", "read open search getattr" },
 	{ "vendor_netmgrd", "sysfs", "file", "read write open getattr" },
 	{ "system_suspend", "sysfs", "file", "read open getattr" },
 	{ "system_suspend", "sysfs", "dir", "read open search getattr" },
