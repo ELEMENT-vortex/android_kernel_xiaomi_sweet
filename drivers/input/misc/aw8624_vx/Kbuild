@@ -1,0 +1,4 @@
+# Integrado en el kernel con CONFIG_VORTEX_AW8624=y; como módulo externo: M=... CONFIG_VORTEX_AW8624=m
+obj-$(CONFIG_VORTEX_AW8624) += aw8624_vx.o
+aw8624_vx-y := aw8624.o
+ccflags-y += -Wno-error
