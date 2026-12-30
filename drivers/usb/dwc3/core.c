@@ -1107,6 +1107,13 @@ static void dwc3_core_setup_global_control(struct dwc3 *dwc)
 	if (DWC3_VER_IS_PRIOR(DWC3, 190A))
 		reg |= DWC3_GCTL_U2RSTECN;
 
+	/*
+	 * sweet: el DT de Xiaomi pide no apagar el reloj interno del
+	 * controlador cuando está quieto; el 4.14 lo cumple y aquí se perdía.
+	 */
+	if (device_property_read_bool(dwc->dev, "snps,disable-clk-gating"))
+		reg |= DWC3_GCTL_DSBLCLKGTNG;
+
 	dwc3_writel(dwc, DWC3_GCTL, reg);
 }
 

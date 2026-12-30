@@ -1819,6 +1819,12 @@ static const struct fs_parameter_spec ext4_param_specs[] = {
 	fsparam_flag	("reservation",		Opt_removed),	/* mount option from ext2/3 */
 	fsparam_flag	("noreservation",	Opt_removed),	/* mount option from ext2/3 */
 	fsparam_u32	("journal",		Opt_removed),	/* mount option from ext2/3 */
+	/*
+	 * sweet: opción del kernel de Xiaomi que el fstab del vendor de sweet
+	 * pone en /mnt/vendor/persist. Sin ella, el montaje falla con EINVAL
+	 * y se pierden el registro de sensores, calibraciones, MAC, etc.
+	 */
+	fsparam_flag	("no_sehash_xattr",	Opt_removed),
 	{}
 };
 

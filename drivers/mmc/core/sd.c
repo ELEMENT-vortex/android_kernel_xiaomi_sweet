@@ -1621,11 +1621,117 @@ free_card:
 }
 
 /*
+ * sweet: Xiaomi compila el 4.14 del sweet con CONFIG_MMC_PARANOID_SD_INIT. Si
+ * la microSD no contesta al darle corriente (al encender o al volver de dormir)
+ * se la corta y se vuelve a probar, hasta cinco veces. Con un solo intento, una
+ * tarjeta que falla la primera se da por extraída: Android la desmonta y mata a
+ * quien la tenga abierta. MediaProvider sirve también el almacenamiento
+ * interno, así que desaparecen los dos a la vez.
+ */
+#define VX_SD_INTENTOS	5
+
+static bool vx_sd_puesta(struct mmc_host *host)
+{
+	return !host->ops->get_cd || host->ops->get_cd(host);
+}
+
+/*
+ * sweet: modo rápido (UHS, líneas a 1,8 V). Si una tarjeta falla dos veces
+ * seguidas al arrancar así, o si hay que reiniciarla porque los datos llegan mal
+ * tras varios intentos, se queda en el modo normal (50 MHz) hasta que se saque:
+ * más vale lenta que desmontada.
+ */
+#define VX_UHS_CAPS	(MMC_CAP_UHS_SDR12 | MMC_CAP_UHS_SDR25 | \
+			 MMC_CAP_UHS_SDR50 | MMC_CAP_UHS_SDR104 | \
+			 MMC_CAP_UHS_DDR50)
+static struct {			/* el teléfono tiene una sola ranura */
+	struct mmc_host *host;
+	u32 caps;		/* modos quitados, para la próxima tarjeta */
+	int fallos;
+} vx_uhs;
+
+static bool vx_uhs_en_uso(struct mmc_host *host)
+{
+	return host->ios.signal_voltage == MMC_SIGNAL_VOLTAGE_180;
+}
+
+static void vx_uhs_quita(struct mmc_host *host)
+{
+	if (!(host->caps & VX_UHS_CAPS))
+		return;
+	vx_uhs.host = host;
+	vx_uhs.caps = host->caps & VX_UHS_CAPS;
+	host->caps &= ~VX_UHS_CAPS;
+	pr_warn("%s: sweet: la microSD falla en modo rápido; sigue en el normal hasta que se saque\n",
+		mmc_hostname(host));
+}
+
+/* Tarjeta recién puesta: con todos los modos */
+static void vx_uhs_repone(struct mmc_host *host)
+{
+	if (vx_uhs.host == host)
+		host->caps |= vx_uhs.caps;
+	vx_uhs.caps = 0;
+	vx_uhs.fallos = 0;
+}
+
+/* Una tarjeta que ya estaba en marcha deja de contestar: a la tercera */
+static void vx_uhs_falla(struct mmc_host *host)
+{
+	if (vx_uhs_en_uso(host) && ++vx_uhs.fallos >= 3)
+		vx_uhs_quita(host);
+}
+
+static int vx_sd_init_card(struct mmc_host *host, u32 ocr,
+			   struct mmc_card *oldcard)
+{
+	int err, i, rapidos = 0;
+
+	if (!oldcard)
+		vx_uhs_repone(host);
+
+	for (i = 1; ; i++) {
+		err = mmc_sd_init_card(host, ocr, oldcard);
+		if (err && err != -ENOENT && vx_uhs_en_uso(host) &&
+		    ++rapidos == 2)
+			vx_uhs_quita(host);
+		/* -ENOENT: contesta, pero es otra tarjeta */
+		if (!err || err == -ENOENT || i == VX_SD_INTENTOS ||
+		    !vx_sd_puesta(host))
+			break;
+
+		pr_warn("%s: sweet: la microSD no contesta (%d), intento %d de %d\n",
+			mmc_hostname(host), err, i, VX_SD_INTENTOS);
+		mmc_power_off(host);
+		/* cada vez más rato sin corriente: 5, 20, 80 y 320 ms */
+		msleep(5 << (2 * (i - 1)));
+		mmc_power_up(host, ocr);
+	}
+
+	if (!err && i > 1)
+		pr_info("%s: sweet: la microSD contesta en el intento %d\n",
+			mmc_hostname(host), i);
+
+	return err;
+}
+
+/*
  * Card detection - card is alive.
  */
 static int mmc_sd_alive(struct mmc_host *host)
 {
-	return mmc_send_status(host->card, NULL);
+	int err = mmc_send_status(host->card, NULL);
+
+	/* sweet: sigue en su sitio pero no contesta: reiniciarla antes de darla por extraída */
+	if (err && host->ops->get_cd && host->ops->get_cd(host)) {
+		pr_warn("%s: sweet: la microSD está puesta y no contesta (%d): se reinicia\n",
+			mmc_hostname(host), err);
+		vx_uhs_falla(host);
+		mmc_power_cycle(host, host->card->ocr);
+		err = vx_sd_init_card(host, host->card->ocr, host->card);
+	}
+
+	return err;
 }
 
 /*
@@ -1789,8 +1895,18 @@ static int _mmc_sd_resume(struct mmc_host *host)
 		goto out;
 
 	mmc_power_up(host, host->card->ocr);
-	err = mmc_sd_init_card(host, host->card->ocr, host->card);
+	err = vx_sd_init_card(host, host->card->ocr, host->card);
 	mmc_card_clr_suspended(host->card);
+	/*
+	 * sweet: al despertar ya no se busca la tarjeta si sigue puesta (ver
+	 * mmc_host_class_complete()), así que hay que pedirlo aquí: si es otra,
+	 * que no se use con los datos de la anterior.
+	 */
+	if (err) {
+		if (err == -ENOENT)
+			mmc_card_set_removed(host->card);
+		mmc_detect_change(host, msecs_to_jiffies(200));
+	}
 
 out:
 	mmc_release_host(host);
@@ -1841,8 +1957,14 @@ static int mmc_sd_runtime_resume(struct mmc_host *host)
 
 static int mmc_sd_hw_reset(struct mmc_host *host)
 {
+	/*
+	 * mmc_blk lo pide una sola vez por fallo, antes del último intento: si ese
+	 * ya va en el modo normal, la lectura sale bien y nadie ve el error.
+	 */
+	if (vx_uhs_en_uso(host))
+		vx_uhs_quita(host);
 	mmc_power_cycle(host, host->card->ocr);
-	return mmc_sd_init_card(host, host->card->ocr, host->card);
+	return vx_sd_init_card(host, host->card->ocr, host->card);
 }
 
 static const struct mmc_bus_ops mmc_sd_ops = {
@@ -1907,7 +2029,7 @@ int mmc_attach_sd(struct mmc_host *host)
 	/*
 	 * Detect and init the card.
 	 */
-	err = mmc_sd_init_card(host, rocr, NULL);
+	err = vx_sd_init_card(host, rocr, NULL);
 	if (err)
 		goto err;
 

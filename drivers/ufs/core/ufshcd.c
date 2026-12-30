@@ -9532,12 +9532,101 @@ static struct ufs_hba_variant_params ufs_hba_vps = {
 	.ondemand_data.downdifferential	= 5,
 };
 
+/*
+ * sweet: read-only UFS_IOCTL_QUERY (msm-4.14 ABI) so vendor librpmb can
+ * read UFS descriptors/attributes/flags. Writes are refused.
+ */
+#define VORTEX_UFS_IOCTL_QUERY 0x5388
+struct vortex_ufs_ioctl_query_data {
+	__u32 opcode;
+	__u8 idn;
+	__u16 buf_size;
+	__u8 buffer[];
+};
+
+static int vortex_ufshcd_ioctl(struct scsi_device *dev, unsigned int cmd,
+			       void __user *buffer)
+{
+	struct ufs_hba *hba = shost_priv(dev->host);
+	struct vortex_ufs_ioctl_query_data q;
+	u8 lun = ufshcd_scsi_to_upiu_lun(dev->lun);
+	u8 desc[QUERY_DESC_MAX_SIZE];
+	int len = 0, err;
+	u32 att = 0;
+	bool flag = false;
+	void *data;
+	u8 index;
+
+	if (cmd != VORTEX_UFS_IOCTL_QUERY)
+		return -ENOIOCTLCMD;
+	if (!buffer || copy_from_user(&q, buffer, sizeof(q)))
+		return -EFAULT;
+
+	/* sweet: era pr_err + msleep(150) del diagnóstico de la fase 0 (como
+	 * el de qseecom): 150 ms de más en cada consulta. */
+	pr_debug("VX> ufsq %s op=%u idn=0x%x lun=0x%x\n", current->comm, q.opcode, q.idn, lun);
+	ufshcd_rpm_get_sync(hba);
+	switch (q.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		if (q.idn == QUERY_DESC_IDN_UNIT) {
+			if (!ufs_is_valid_unit_desc_lun(&hba->dev_info, lun)) {
+				err = -EINVAL;
+				break;
+			}
+			index = lun;
+		} else {
+			index = 0;
+		}
+		len = min_t(int, QUERY_DESC_MAX_SIZE, q.buf_size);
+		memset(desc, 0, sizeof(desc));
+		err = ufshcd_query_descriptor_retry(hba, q.opcode, q.idn, index,
+						    0, desc, &len);
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		index = (q.idn == QUERY_ATTR_IDN_DYN_CAP_NEEDED ||
+			 q.idn == QUERY_ATTR_IDN_CORR_PRG_BLK_NUM) ? lun : 0;
+		err = ufshcd_query_attr_retry(hba, q.opcode, q.idn, index, 0, &att);
+		break;
+	case UPIU_QUERY_OPCODE_READ_FLAG:
+		err = ufshcd_query_flag_retry(hba, q.opcode, q.idn, 0, &flag);
+		break;
+	default:
+		dev_warn(hba->dev, "sweet: refused UFS query opcode 0x%x idn 0x%x\n",
+			 q.opcode, q.idn);
+		err = -EPERM;
+		break;
+	}
+	ufshcd_rpm_put_sync(hba);
+	if (err)
+		return err;
+
+	switch (q.opcode) {
+	case UPIU_QUERY_OPCODE_READ_DESC:
+		q.buf_size = min_t(int, q.buf_size, len);
+		data = desc;
+		break;
+	case UPIU_QUERY_OPCODE_READ_ATTR:
+		q.buf_size = sizeof(u32);
+		data = &att;
+		break;
+	default:
+		q.buf_size = 1;
+		data = &flag;
+		break;
+	}
+	if (copy_to_user(buffer, &q, sizeof(q)) ||
+	    copy_to_user(buffer + sizeof(q), data, q.buf_size))
+		return -EFAULT;
+	return 0;
+}
+
 static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
 	.proc_name		= UFSHCD,
 	.map_queues		= ufshcd_map_queues,
 	.queuecommand		= ufshcd_queuecommand,
+	.ioctl			= vortex_ufshcd_ioctl,
 	.mq_poll		= ufshcd_poll,
 	.sdev_init		= ufshcd_sdev_init,
 	.sdev_configure		= ufshcd_sdev_configure,

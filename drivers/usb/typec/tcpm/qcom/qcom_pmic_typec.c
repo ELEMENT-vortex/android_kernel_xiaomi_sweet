@@ -130,6 +130,19 @@ fwnode_remove:
 	return ret;
 }
 
+/*
+ * sweet: como smb5_shutdown() del 4.14, dejar el puerto solo como receptor al
+ * apagar. (No era la causa de que «reboot bootloader» acabase en el sistema:
+ * eso venía del voto de bus de QUP1, mal puesto en sm7150.dtsi.)
+ */
+static void qcom_pmic_typec_shutdown(struct platform_device *pdev)
+{
+	struct pmic_typec *tcpm = platform_get_drvdata(pdev);
+
+	tcpm->port_stop(tcpm);
+	tcpm->tcpc.start_toggling(&tcpm->tcpc, TYPEC_PORT_SNK, TYPEC_CC_OPEN);
+}
+
 static void qcom_pmic_typec_remove(struct platform_device *pdev)
 {
 	struct pmic_typec *tcpm = platform_get_drvdata(pdev);
@@ -164,6 +177,7 @@ static struct platform_driver qcom_pmic_typec_driver = {
 	},
 	.probe = qcom_pmic_typec_probe,
 	.remove = qcom_pmic_typec_remove,
+	.shutdown = qcom_pmic_typec_shutdown,
 };
 
 module_platform_driver(qcom_pmic_typec_driver);

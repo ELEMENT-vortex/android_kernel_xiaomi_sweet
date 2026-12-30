@@ -23,6 +23,7 @@
 #include <linux/mmc/slot-gpio.h>
 
 #include "core.h"
+#include "card.h"
 #include "crypto.h"
 #include "host.h"
 #include "slot-gpio.h"
@@ -55,6 +56,16 @@ static int mmc_host_class_prepare(struct device *dev)
 static void mmc_host_class_complete(struct device *dev)
 {
 	struct mmc_host *host = cls_dev_to_mmc_host(dev);
+
+	/*
+	 * sweet: CONFIG_MMC_BLOCK_DEFERRED_RESUME del 4.14. Si la microSD sigue
+	 * puesta no se enciende en cada despertar (cientos por noche), sino la
+	 * primera vez que alguien la use.
+	 */
+	if (host->card && mmc_card_sd(host->card) &&
+	    mmc_card_suspended(host->card) &&
+	    host->ops->get_cd && host->ops->get_cd(host) > 0)
+		return;
 
 	_mmc_detect_change(host, 0, false);
 }

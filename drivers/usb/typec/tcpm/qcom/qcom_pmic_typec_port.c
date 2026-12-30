@@ -10,6 +10,7 @@
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -263,6 +264,13 @@ static irqreturn_t pmic_typec_port_isr(int irq, void *dev_id)
 
 done:
 	spin_unlock_irqrestore(&pmic_typec_port->lock, flags);
+
+	/*
+	 * sweet: el TCPM sigue con temporizadores (antirrebote, VBUS, USB);
+	 * sin esto el sistema se vuelve a dormir antes de acabar.
+	 */
+	if (vbus_change || cc_change)
+		pm_wakeup_dev_event(pmic_typec_port->dev, 5000, false);
 
 	if (vbus_change)
 		tcpm_vbus_change(pmic_typec_port->tcpm_port);
@@ -757,7 +765,20 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
 						irq_data);
 		if (ret)
 			return ret;
+
+		/*
+		 * sweet: como el 4.14 (smb5: typec-state-change es «wake»),
+		 * enchufar algo despierta al sistema; si no, un auricular o un
+		 * pendrive no aparece hasta encender la pantalla.
+		 */
+		if (irq_data->virq == PMIC_TYPEC_CC_STATE_IRQ ||
+		    irq_data->virq == PMIC_TYPEC_ATTACH_DETACH_IRQ)
+			enable_irq_wake(irq);
 	}
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
 
 	tcpm->pmic_typec_port = pmic_typec_port;
 

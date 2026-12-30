@@ -1213,6 +1213,22 @@ static int tcpm_mux_set(struct tcpm_port *port, int state,
 
 	if (port->role_sw) {
 		ret = usb_role_switch_set_role(port->role_sw, usb_role);
+		if (ret == -EOPNOTSUPP) {
+			/*
+			 * sweet: el conmutador se desregistró (dwc3 desligado y
+			 * religado por la detección QC3 de qcom_smbx): se usa
+			 * el nuevo.
+			 */
+			struct usb_role_switch *sw =
+				fwnode_usb_role_switch_get(port->tcpc->fwnode);
+
+			if (!IS_ERR_OR_NULL(sw)) {
+				usb_role_switch_put(port->role_sw);
+				port->role_sw = sw;
+				tcpm_log(port, "role switch renovado");
+				ret = usb_role_switch_set_role(sw, usb_role);
+			}
+		}
 		if (ret)
 			return ret;
 	}

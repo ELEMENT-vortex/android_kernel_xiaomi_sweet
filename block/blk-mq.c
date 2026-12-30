@@ -37,6 +37,7 @@
 #include <trace/hooks/blk.h>
 
 #include <linux/t10-pi.h>
+#include <linux/vx_wdog.h>
 #include "blk.h"
 #include "blk-mq.h"
 #include "blk-mq-debugfs.h"
@@ -1277,6 +1278,14 @@ static int blk_softirq_cpu_dead(unsigned int cpu)
 	return 0;
 }
 
+#ifdef CONFIG_VORTEX_WDOG
+/* sweet: lecturas y escrituras hechas que tenía que rematar un núcleo colgado. */
+void vx_blk_rescata(int cpu)
+{
+	blk_softirq_cpu_dead(cpu);
+}
+#endif
+
 static void __blk_mq_complete_request_remote(void *data)
 {
 	__raise_softirq_irqoff(BLOCK_SOFTIRQ);
@@ -1305,8 +1314,8 @@ static inline bool blk_mq_complete_need_ipi(struct request *rq)
 	     cpus_equal_capacity(cpu, rq->mq_ctx->cpu)))
 		return false;
 
-	/* don't try to IPI to an offline CPU */
-	return cpu_online(rq->mq_ctx->cpu);
+	/* don't try to IPI to an offline CPU, ni a uno colgado (vx_wdog) */
+	return cpu_active(rq->mq_ctx->cpu);
 }
 
 static void blk_mq_complete_send_ipi(struct request *rq)

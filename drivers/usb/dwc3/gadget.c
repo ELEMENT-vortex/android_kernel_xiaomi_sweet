@@ -2725,10 +2725,59 @@ static void dwc3_gadget_disable_irq(struct dwc3 *dwc);
 static void __dwc3_gadget_stop(struct dwc3 *dwc);
 static int __dwc3_gadget_start(struct dwc3 *dwc);
 
+/*
+ * sweet (sweet): como dwc3-msm de msm-4.14, mantener el sistema despierto
+ * mientras un host (PC) tiene el gadget enumerado. Sin esto el teléfono
+ * entra en s2idle con el cable de datos puesto, el PHY se apaga y el host
+ * ve una desconexión en cada suspensión (adb se cae). Con un cargador de
+ * pared no hay enumeración (conndone) y no se retiene nada; se suelta al
+ * desconectar, al quitar el pull-up o cuando el host suspende el bus (U3).
+ */
+static struct wakeup_source *vx_usb_ws;
+static bool vx_retener = true;
+
+static void vx_usb_despierto(bool on)
+{
+	if (!vx_usb_ws)
+		return;
+	if (on && READ_ONCE(vx_retener))
+		__pm_stay_awake(vx_usb_ws);
+	else
+		__pm_relax(vx_usb_ws);
+}
+
+/*
+ * Sin VBUS (aviso del cargador por el glue): el PC ya no está, soltar la
+ * retención aunque el controlador no haya dado el evento de desconexión.
+ */
+void vx_dwc3_sin_vbus(void)
+{
+	vx_usb_despierto(false);
+}
+
+/* dwc3.vx_retener=0: no retener la suspensión con el PC (medidas de reposo con cable) */
+static int vx_retener_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret && !READ_ONCE(vx_retener))
+		vx_usb_despierto(false);
+	return ret;
+}
+
+static const struct kernel_param_ops vx_retener_ops = {
+	.set = vx_retener_set,
+	.get = param_get_bool,
+};
+module_param_cb(vx_retener, &vx_retener_ops, &vx_retener, 0644);
+MODULE_PARM_DESC(vx_retener, "retener la suspensión mientras un PC tiene el gadget enumerado");
+
 static int dwc3_gadget_soft_disconnect(struct dwc3 *dwc)
 {
 	unsigned long flags;
 	int ret;
+
+	vx_usb_despierto(false);
 
 	spin_lock_irqsave(&dwc->lock, flags);
 	if (!dwc->pullups_connected) {
@@ -2833,6 +2882,12 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	 * halted/stopped during runtime suspend.
 	 */
 	if (!is_on) {
+		/*
+		 * sweet: soltar la retención aquí; las salidas tempranas de
+		 * abajo (runtime PM) no llegan a soft_disconnect y el teléfono
+		 * no volvía a suspenderse tras quitar el gadget con el cable puesto.
+		 */
+		vx_usb_despierto(false);
 		pm_runtime_barrier(dwc->dev);
 		if (pm_runtime_suspended(dwc->dev))
 			return 0;
@@ -4151,6 +4206,7 @@ static void dwc3_clear_stall_all_ep(struct dwc3 *dwc)
 static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 {
 	int			reg;
+	vx_usb_despierto(false);
 
 	dwc->suspended = false;
 
@@ -4266,6 +4322,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 	u32			reg;
 	u8			lanes = 1;
 	u8			speed;
+	vx_usb_despierto(true);
 
 	if (!dwc->softconnect)
 		return;
@@ -4408,6 +4465,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	vx_usb_despierto(true);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4549,6 +4607,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
+		vx_usb_despierto(false);
 		dwc3_suspend_gadget(dwc);
 	}
 
@@ -4781,6 +4840,9 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	int irq;
 	struct device *dev;
 
+	if (!vx_usb_ws)
+		vx_usb_ws = wakeup_source_register(dwc->dev, "vx_usb_pc");
+
 	irq = dwc3_gadget_get_irq(dwc);
 	if (irq < 0) {
 		ret = irq;
@@ -4906,6 +4968,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 {
 	if (!dwc->gadget)
 		return;
+
+	vx_usb_despierto(false);
 
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);

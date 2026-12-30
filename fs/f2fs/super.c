@@ -238,6 +238,7 @@ enum {
 	Opt_jqfmt,
 	Opt_checkpoint,
 	Opt_lookup_mode,
+	Opt_vx_antigua,
 	Opt_resizable_tail_secno,
 	Opt_err,
 };
@@ -370,6 +371,9 @@ static const struct fs_parameter_spec f2fs_param_specs[] = {
 	fsparam_flag("age_extent_cache", Opt_age_extent_cache),
 	fsparam_enum("errors", Opt_errors, f2fs_param_errors),
 	fsparam_enum("lookup_mode", Opt_lookup_mode, f2fs_param_lookup_mode),
+	/* sweet: opciones del 4.14 que ya no existen y siguen en algún fstab */
+	fsparam_string("whint_mode", Opt_vx_antigua),
+	fsparam_string("io_bits", Opt_vx_antigua),
 	fsparam_u32("resizable_tail_secno", Opt_resizable_tail_secno),
 	{}
 };
@@ -1252,6 +1256,11 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case Opt_nat_bits:
 		ctx_set_opt(ctx, F2FS_MOUNT_NAT_BITS);
+		break;
+	case Opt_vx_antigua:
+		/* Rechazarla dejaría a Android sin /data */
+		f2fs_info(NULL, "sweet: se ignora la opción antigua %s=%s",
+			  param->key, param->string);
 		break;
 	case Opt_lookup_mode:
 		F2FS_CTX_INFO(ctx).lookup_mode = result.uint_32;

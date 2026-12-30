@@ -237,6 +237,23 @@ static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
 	return 0;
 }
 
+/*
+ * sweet sweet (SM7150): las velocidades del 4.14 (75 y 300 MHz), y la intermedia que
+ * admite la tensión de cada escalón del UFS. Se sube después de subir la tensión y se
+ * baja antes de bajarla, siempre con el enlace en hibern8.
+ */
+static int ufs_qcom_ice_scale(struct ufs_qcom_host *host, unsigned long ufs_hz)
+{
+	unsigned long hz = ufs_hz > 100000000 ? 300000000 :
+			   ufs_hz > 50000000 ? 150000000 : 75000000;
+
+	if (!(host->hba->caps & UFSHCD_CAP_CRYPTO) ||
+	    !of_device_is_compatible(host->hba->dev->of_node, "qcom,sm7150-ufshc"))
+		return 0;
+
+	return qcom_ice_scale_clk(host->ice, hz);
+}
+
 static int ufs_qcom_ice_keyslot_program(struct blk_crypto_profile *profile,
 					const struct blk_crypto_key *key,
 					unsigned int slot)
@@ -335,6 +352,11 @@ static inline int ufs_qcom_ice_suspend(struct ufs_qcom_host *host)
 	return 0;
 }
 
+static inline int ufs_qcom_ice_scale(struct ufs_qcom_host *host, unsigned long ufs_hz)
+{
+	return 0;
+}
+
 static void ufs_qcom_config_ice_allocator(struct ufs_qcom_host *host)
 {
 }
@@ -354,6 +376,20 @@ static void ufs_qcom_disable_lane_clks(struct ufs_qcom_host *host)
 static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
+
+	/*
+	 * sweet: idempotente, como ufs_qcom_disable_lane_clks(). Al reanudar,
+	 * ufs_qcom_setup_clocks(PRE_CHANGE, on) los activa (enlace en hibern8)
+	 * y ufs_qcom_resume() los vuelve a activar; al suspender solo se
+	 * sueltan una vez (la bandera ya está a false). Cada ciclo de runtime
+	 * PM dejaba +1 en prepare/enable de todos los relojes del nodo
+	 * (axi, ahb, unipro, símbolos y ref_clk = bi_tcxo): el UFS seguía con
+	 * relojes y gpll0 encendidos estando suspendido y el XO quedaba votado
+	 * también en el voto de reposo (aosd/cxsd siempre a 0). Medido en
+	 * video29: 77 -> 93 activaciones en ~1 min con runtime_status=suspended.
+	 */
+	if (host->is_lane_clks_enabled)
+		return 0;
 
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
@@ -1811,8 +1847,12 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 	int err;
 
 	/* check the host controller state before sending hibern8 cmd */
-	if (!ufshcd_is_hba_active(hba))
+	if (!ufshcd_is_hba_active(hba)) {
+		/* sweet: recién reiniciado, al despertar: sin tráfico, solo sigue el ICE */
+		if (status == (scale_up ? POST_CHANGE : PRE_CHANGE))
+			return ufs_qcom_ice_scale(host, target_freq);
 		return 0;
+	}
 
 	if (status == PRE_CHANGE) {
 		err = ufshcd_uic_hibern8_enter(hba);
@@ -1821,7 +1861,8 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 		if (scale_up)
 			err = ufs_qcom_clk_scale_up_pre_change(hba, target_freq);
 		else
-			err = ufs_qcom_clk_scale_down_pre_change(hba);
+			err = ufs_qcom_clk_scale_down_pre_change(hba) ?:
+			      ufs_qcom_ice_scale(host, target_freq);
 
 		if (err) {
 			ufshcd_uic_hibern8_exit(hba);
@@ -1829,7 +1870,8 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 		}
 	} else {
 		if (scale_up)
-			err = ufs_qcom_clk_scale_up_post_change(hba);
+			err = ufs_qcom_clk_scale_up_post_change(hba) ?:
+			      ufs_qcom_ice_scale(host, target_freq);
 		else
 			err = ufs_qcom_clk_scale_down_post_change(hba, target_freq);
 
@@ -2368,14 +2410,24 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
 	case 300000000:
 		gear = UFS_HS_G4;
 		break;
+	case 240000000:
 	case 201500000:
+	case 200000000:
 		gear = UFS_HS_G3;
 		break;
 	case 150000000:
+		/*
+		 * sweet: en el SM7150 es la velocidad máxima y el 4.14 va con ella en
+		 * HS-G3, que es lo que admite el UFS del sweet. Con G2 leía a la mitad.
+		 */
+		gear = of_device_is_compatible(hba->dev->of_node, "qcom,sm7150-ufshc") ?
+		       UFS_HS_G3 : UFS_HS_G2;
+		break;
 	case 100000000:
 		gear = UFS_HS_G2;
 		break;
 	case 75000000:
+	case 50000000:
 	case 37500000:
 		gear = UFS_HS_G1;
 		break;
@@ -2842,7 +2894,23 @@ static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
 	.no_phy_retention = true,
 };
 
+/*
+ * sweet sweet (SM7150): con el enlace en hibern8 durante la suspensión
+ * (spm_lvl 3) el UFS no sale de hibern8 al reanudar cuando el SoC ha
+ * llegado al reposo profundo (XO apagado, CX en retención): «pwr ctrl cmd
+ * 0x18 ... failed, host upmcrs:0x5», «link startup failed», errores de E/S
+ * y reinicio por init (18/12, cuatro veces). Ocurre desde que el procesador
+ * vota el XO apagado y el ADSP vuelve a dormir. Igual que en SM8550/SM8650,
+ * el PHY no conserva el estado: se apaga el enlace al suspender (spm_lvl 5)
+ * y al reanudar se rehace el arranque del enlace. Volver al modo anterior:
+ * echo 3 > /sys/bus/platform/devices/1d84000.ufshc/spm_lvl
+ */
+static const struct ufs_qcom_drvdata ufs_qcom_sm7150_drvdata = {
+	.no_phy_retention = true,
+};
+
 static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
+	{ .compatible = "qcom,sm7150-ufshc", .data = &ufs_qcom_sm7150_drvdata },
 	{ .compatible = "qcom,ufshc" },
 	{ .compatible = "qcom,sm8550-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sm8650-ufshc", .data = &ufs_qcom_sm8550_drvdata },

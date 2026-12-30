@@ -22,6 +22,8 @@
 #include <linux/iopoll.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
+#include <linux/usb/vx_dwc3.h>
+#include <linux/workqueue.h>
 #include "core.h"
 
 /* USB QSCRATCH Hardware registers */
@@ -29,6 +31,9 @@
 #define UTMI_OTG_VBUS_VALID			BIT(20)
 #define SW_SESSVLD_SEL				BIT(28)
 
+/* sweet: reloj maestro de las RAM, siempre encendido como en el 4.14 */
+#define QSCRATCH_CGCTL				0x28
+#define CGCTL_RAM_CLK_EN			GENMASK(4, 3)
 #define QSCRATCH_SS_PHY_CTRL			0x30
 #define LANE0_PWR_PRESENT			BIT(24)
 
@@ -130,6 +135,41 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
 				  UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL);
 	}
 }
+
+/*
+ * sweet: VBUS según el cargador (vx_smbx), ver <linux/usb/vx_dwc3.h>. Se
+ * aplica desde una cola congelable: no corre con el glue suspendido (relojes
+ * apagados) durante la suspensión del sistema.
+ */
+static struct dwc3_qcom *vx_qcom;
+static bool vx_vbus = true;	/* hasta que el cargador diga otra cosa */
+static DEFINE_MUTEX(vx_vbus_lock);
+
+static void vx_vbus_aplicar(struct work_struct *work)
+{
+	bool presente = READ_ONCE(vx_vbus);
+
+	mutex_lock(&vx_vbus_lock);
+	if (vx_qcom && !vx_qcom->is_suspended &&
+	    vx_qcom->mode != USB_DR_MODE_HOST) {
+		dwc3_qcom_vbus_override_enable(vx_qcom, presente);
+		dev_info(vx_qcom->dev, "sweet: VBUS %s\n",
+			 presente ? "presente" : "ausente");
+	}
+	mutex_unlock(&vx_vbus_lock);
+	if (!presente)
+		vx_dwc3_sin_vbus();
+}
+static DECLARE_WORK(vx_vbus_work, vx_vbus_aplicar);
+
+void vx_dwc3_qcom_vbus(bool presente)
+{
+	if (READ_ONCE(vx_vbus) == presente && !presente)
+		return;
+	WRITE_ONCE(vx_vbus, presente);
+	queue_work(system_freezable_wq, &vx_vbus_work);
+}
+EXPORT_SYMBOL_GPL(vx_dwc3_qcom_vbus);
 
 static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
@@ -793,6 +833,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ignore_pipe_clk)
 		dwc3_qcom_select_utmi_clk(qcom);
 
+	if (device_property_read_bool(dev, "vortex,ram-clk-siempre"))
+		dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_CGCTL,
+				  CGCTL_RAM_CLK_EN);
+
 	ret = dwc3_qcom_of_register_core(pdev);
 	if (ret) {
 		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
@@ -805,9 +849,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->mode = usb_get_dr_mode(&qcom->dwc3->dev);
 
-	/* enable vbus override for device mode */
+	/* enable vbus override for device mode (sweet: si el cargador ve VBUS) */
 	if (qcom->mode != USB_DR_MODE_HOST)
-		dwc3_qcom_vbus_override_enable(qcom, true);
+		dwc3_qcom_vbus_override_enable(qcom, READ_ONCE(vx_vbus));
 
 	/* register extcon to override sw_vbus on Vbus change later */
 	ret = dwc3_qcom_register_extcon(qcom);
@@ -822,6 +866,12 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
+
+	mutex_lock(&vx_vbus_lock);
+	vx_qcom = qcom;
+	mutex_unlock(&vx_vbus_lock);
+	/* el cargador pudo cambiar VBUS durante la sonda */
+	queue_work(system_freezable_wq, &vx_vbus_work);
 
 	return 0;
 
@@ -847,8 +897,22 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int i;
 
+	mutex_lock(&vx_vbus_lock);
+	if (vx_qcom == qcom)
+		vx_qcom = NULL;
+	mutex_unlock(&vx_vbus_lock);
+
 	of_platform_depopulate(&pdev->dev);
 	platform_device_put(qcom->dwc3);
+
+	/*
+	 * sweet: cortar el runtime PM antes de apagar los relojes.
+	 * pm_runtime_allow() encola en otra CPU la suspensión del glue, que lee
+	 * PWR_EVNT_IRQ_STAT; al final de remove() eso caía con los relojes ya
+	 * apagados y bloqueaba el SoC (PC -> cargador de pared).
+	 */
+	pm_runtime_disable(dev);
+	pm_runtime_allow(dev);
 
 	for (i = qcom->num_clocks - 1; i >= 0; i--) {
 		clk_disable_unprepare(qcom->clks[i]);
@@ -858,9 +922,6 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 
 	dwc3_qcom_interconnect_exit(qcom);
 	reset_control_assert(qcom->resets);
-
-	pm_runtime_allow(dev);
-	pm_runtime_disable(dev);
 }
 
 static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
