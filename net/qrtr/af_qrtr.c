@@ -892,6 +892,20 @@ static int qrtr_bcast_enqueue(struct qrtr_node *node, struct sk_buff *skb,
 	return 0;
 }
 
+/*
+ * sweet (diagnóstico): con vx_trace_comm=<comm> se vuelcan en hexadecimal
+ * los mensajes QRTR que envía y recibe ese proceso (p. ej. el QMI de
+ * netmgrd, que solo registra por diag). Vacío = desactivado.
+ */
+static char vx_trace_comm[TASK_COMM_LEN];
+module_param_string(vx_trace_comm, vx_trace_comm, sizeof(vx_trace_comm), 0644);
+
+static bool vx_qrtr_trace(void)
+{
+	return vx_trace_comm[0] &&
+	       !strncmp(current->comm, vx_trace_comm, TASK_COMM_LEN);
+}
+
 static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 {
 	DECLARE_SOCKADDR(struct sockaddr_qrtr *, addr, msg->msg_name);
@@ -984,6 +998,11 @@ static int qrtr_sendmsg(struct socket *sock, struct msghdr *msg, size_t len)
 	}
 
 	type = le32_to_cpu(qrtr_type);
+	if (vx_qrtr_trace())
+		pr_info("VXQ> %s[%d] p%u -> %u:%u t%u len %zu: %*ph\n",
+			current->comm, task_pid_nr(current), ipc->us.sq_port,
+			addr->sq_node, addr->sq_port, type, len,
+			(int)min_t(size_t, len, 96), skb->data);
 	rc = enqueue_fn(node, skb, type, &ipc->us, addr);
 	if (rc >= 0)
 		rc = len;
@@ -1058,6 +1077,11 @@ static int qrtr_recvmsg(struct socket *sock, struct msghdr *msg,
 	if (rc < 0)
 		goto out;
 	rc = copied;
+	if (vx_qrtr_trace())
+		pr_info("VXQ< %s[%d] p%u <- %u:%u len %d: %*ph\n",
+			current->comm, task_pid_nr(current),
+			qrtr_sk(sk)->us.sq_port, cb->src_node, cb->src_port,
+			copied, min_t(int, copied, 96), skb->data);
 
 	if (addr) {
 		/* There is an anonymous 2-byte hole after sq_family,

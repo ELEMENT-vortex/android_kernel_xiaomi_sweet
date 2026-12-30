@@ -157,6 +157,7 @@ static int ipa_runtime_resume(struct device *dev)
 static int ipa_suspend(struct device *dev)
 {
 	struct ipa *ipa = dev_get_drvdata(dev);
+	int ret;
 
 	/* Increment the disable depth to ensure that the IRQ won't
 	 * be re-enabled until the matching _enable call in
@@ -167,9 +168,22 @@ static int ipa_suspend(struct device *dev)
 	 * irq wake. If wakeup is enabled for the IPA then the IRQ
 	 * will still cause the system to wake up, see irq_set_irq_wake().
 	 */
-	ipa_interrupt_irq_disable(ipa);
+	ret = ipa_interrupt_irq_disable(ipa);
+	if (ret) {
+		/*
+		 * sweet: con disable_irq() se quedaba aquí hasta que
+		 * dpm_watchdog reiniciaba (medido el 26/12: 60 s).
+		 */
+		dev_warn(dev, "sweet: el IPA sigue atendiendo un aviso; no se duerme (%d)\n",
+			 ret);
+		return ret;
+	}
 
-	return pm_runtime_force_suspend(dev);
+	ret = pm_runtime_force_suspend(dev);
+	if (ret)	/* sin dormir no hay ipa_resume() que la encienda */
+		ipa_interrupt_irq_enable(ipa);
+
+	return ret;
 }
 
 static int ipa_resume(struct device *dev)

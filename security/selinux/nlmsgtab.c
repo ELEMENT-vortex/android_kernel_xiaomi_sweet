@@ -165,6 +165,17 @@ static int nlmsg_perm(u16 nlmsg_type, u32 *perm, const struct nlmsg_perm *tab,
 	return err;
 }
 
+/*
+ * sweet: legacy (pre-netlink_xperm) permission for an RTM_* message, used by
+ * selinux_netlink_send() to honour old vendor policy that only grants
+ * nlmsg_write.  Returns 0 and sets *perm, or -EINVAL.
+ */
+int selinux_nlmsg_route_legacy_perm(u16 nlmsg_type, u32 *perm)
+{
+	return nlmsg_perm(nlmsg_type, perm, nlmsg_route_perms,
+			  sizeof(nlmsg_route_perms));
+}
+
 int selinux_nlmsg_lookup(u16 sclass, u16 nlmsg_type, u32 *perm)
 {
 	/* While it is possible to add a similar permission to other netlink

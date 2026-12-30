@@ -1244,7 +1244,13 @@ int ipa_endpoint_skb_tx(struct ipa_endpoint *endpoint, struct sk_buff *skb)
 	 * If not, see if we can linearize it before giving up.
 	 */
 	nr_frags = skb_shinfo(skb)->nr_frags;
-	if (nr_frags > endpoint->skb_frag_max) {
+	/*
+	 * sweet: gsi_trans_skb_add() solo admite transacciones de un TRE
+	 * (WARN_ON(rsvd_count != 1)), pero el netdev anuncia NETIF_F_SG y
+	 * netmgrd lo activa: cualquier skb con fragmentos fallaba con -EINVAL
+	 * y la cola TX se atascaba. Se linealiza siempre que haya fragmentos.
+	 */
+	if (nr_frags) {
 		if (skb_linearize(skb))
 			return -E2BIG;
 		nr_frags = 0;

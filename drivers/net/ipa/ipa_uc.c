@@ -161,8 +161,19 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
 			pm_runtime_mark_last_busy(dev);
 			(void)pm_runtime_put_autosuspend(dev);
 			ipa->uc_powered = false;
-		} else {
-			dev_warn(dev, "unexpected init_completed response\n");
+		} else if (!ipa->uc_loaded) {
+			/*
+			 * sweet: el driver se cargó con el módem ya en marcha
+			 * y no vio su arranque (ipa_uc_power() no se llamó). El
+			 * microcontrolador está cargado igual: sin anotarlo, al
+			 * reiniciarse el módem se le pedía cargarlo otra vez
+			 * (skip_uc_load=0), no recibía respuesta y caía en
+			 * bucle a los 10 s («didnt rx any ind frm HWP»). No hay
+			 * referencia de energía que soltar.
+			 */
+			dev_info(dev, "sweet: microcontrolador ya cargado por el módem\n");
+			ipa->uc_loaded = true;
+			ipa_power_retention(ipa, true);
 		}
 		break;
 	default:
@@ -217,6 +228,12 @@ void ipa_uc_power(struct ipa *ipa)
 	if (already)
 		return;
 	already = true;		/* Only do this on first boot */
+
+	/* sweet: si ya está cargado no volverá a avisar y la referencia de
+	 * energía no se soltaría nunca.
+	 */
+	if (ipa->uc_loaded)
+		return;
 
 	/* This power reference dropped in ipa_uc_response_hdlr() above */
 	ret = pm_runtime_get_sync(dev);

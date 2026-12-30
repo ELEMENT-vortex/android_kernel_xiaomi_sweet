@@ -9,6 +9,8 @@
 #include <linux/if_arp.h>
 #include <linux/if_rmnet.h>
 #include <linux/netdevice.h>
+#include <linux/uaccess.h>
+#include <linux/capability.h>
 #include <linux/pm_runtime.h>
 #include <linux/skbuff.h>
 #include <net/pkt_sched.h>
@@ -212,10 +214,152 @@ void ipa_modem_skb_rx(struct net_device *netdev, struct sk_buff *skb)
 	}
 }
 
+/*
+ * sweet: API de ioctls de rmnet_ipa (msm-4.14, uapi msm_rmnet.h) para el
+ * netmgrd de QTI. netmgrd configura rmnet_ipa0 con SIOCDEVPRIVATE
+ * (RMNET_IOCTL_*), y sin respuesta no crea los rmnet_data. La IPA upstream
+ * ya configura los endpoints de forma fija (QMAP + checksum v4 +
+ * agregación), así que los SET se aceptan y los GET devuelven lo mismo que
+ * rmnet_ipa.c de downstream.
+ */
+#define VX_RMNET_IOCTL_SET_LLP_ETHERNET	0x89F1
+#define VX_RMNET_IOCTL_SET_LLP_IP	0x89F2
+#define VX_RMNET_IOCTL_GET_LLP		0x89F3
+#define VX_RMNET_IOCTL_SET_QOS_ENABLE	0x89F4
+#define VX_RMNET_IOCTL_SET_QOS_DISABLE	0x89F5
+#define VX_RMNET_IOCTL_GET_QOS		0x89F6
+#define VX_RMNET_IOCTL_GET_OPMODE	0x89F7
+#define VX_RMNET_IOCTL_OPEN		0x89F8
+#define VX_RMNET_IOCTL_CLOSE		0x89F9
+#define VX_RMNET_IOCTL_FLOW_ENABLE	0x89FA
+#define VX_RMNET_IOCTL_FLOW_DISABLE	0x89FB
+#define VX_RMNET_IOCTL_FLOW_SET_HNDL	0x89FC
+#define VX_RMNET_IOCTL_EXTENDED		0x89FD
+
+#define VX_EXT_GET_SUPPORTED_FEATURES	0x00
+#define VX_EXT_SET_MRU			0x01
+#define VX_EXT_GET_MRU			0x02
+#define VX_EXT_GET_EPID			0x03
+#define VX_EXT_GET_DRIVER_NAME		0x04
+#define VX_EXT_ADD_MUX_CHANNEL		0x05
+#define VX_EXT_GET_EP_PAIR		0x10
+#define VX_EXT_GET_SG_SUPPORT		0x17
+
+#define VX_RMNET_MODE_NONE		0x00
+#define VX_RMNET_MODE_LLP_IP		0x02
+#define VX_FEAT_NOTIFY_MUX_CHANNEL	BIT(0)
+#define VX_FEAT_SET_EGRESS_DATA_FORMAT	BIT(1)
+#define VX_FEAT_SET_INGRESS_DATA_FORMAT	BIT(2)
+
+struct vx_rmnet_ext {
+	u32 extended_ioctl;
+	union {
+		u32 data;
+		s8 if_name[IFNAMSIZ];
+		struct {
+			u32 mux_id;
+			s8 vchannel_name[IFNAMSIZ];
+		} mux;
+		struct {
+			u32 consumer_pipe_num;
+			u32 producer_pipe_num;
+		} ep_pair;
+		struct {
+			u32 legacy;
+			u32 agg_size;
+			u32 agg_count;
+		} ingress;
+	} u;
+};
+
+static u32 vx_rmnet_mru = 1000;
+
+static int vx_ipa_siocdevprivate(struct net_device *netdev, struct ifreq *ifr,
+				 void __user *data, int cmd)
+{
+	struct ipa_priv *priv = netdev_priv(netdev);
+	struct vx_rmnet_ext ext;
+	u32 mode;
+
+	switch (cmd) {
+	case VX_RMNET_IOCTL_SET_LLP_ETHERNET:
+	case VX_RMNET_IOCTL_SET_LLP_IP:
+	case VX_RMNET_IOCTL_SET_QOS_DISABLE:
+	case VX_RMNET_IOCTL_OPEN:
+	case VX_RMNET_IOCTL_CLOSE:
+	case VX_RMNET_IOCTL_FLOW_SET_HNDL:
+		netdev_dbg(netdev, "VX rmnet ioctl 0x%x\n", cmd);
+		return 0;
+	case VX_RMNET_IOCTL_SET_QOS_ENABLE:
+		return -EINVAL;
+	case VX_RMNET_IOCTL_FLOW_ENABLE:
+	case VX_RMNET_IOCTL_FLOW_DISABLE:
+		return 0;
+	case VX_RMNET_IOCTL_GET_LLP:
+	case VX_RMNET_IOCTL_GET_OPMODE:
+	case VX_RMNET_IOCTL_GET_QOS:
+		mode = cmd == VX_RMNET_IOCTL_GET_QOS ? VX_RMNET_MODE_NONE :
+						      VX_RMNET_MODE_LLP_IP;
+		return copy_to_user(data, &mode, sizeof(mode)) ? -EFAULT : 0;
+	case VX_RMNET_IOCTL_EXTENDED:
+		break;
+	default:
+		netdev_info(netdev, "VX rmnet ioctl 0x%x no soportado\n", cmd);
+		return -EOPNOTSUPP;
+	}
+
+	if (!ns_capable(dev_net(netdev)->user_ns, CAP_NET_ADMIN))
+		return -EPERM;
+	if (copy_from_user(&ext, data, sizeof(ext)))
+		return -EFAULT;
+
+	netdev_info(netdev, "VX rmnet ext 0x%x data 0x%x\n",
+		    ext.extended_ioctl, ext.u.data);
+	switch (ext.extended_ioctl) {
+	case VX_EXT_GET_SUPPORTED_FEATURES:
+		ext.u.data = VX_FEAT_NOTIFY_MUX_CHANNEL |
+			     VX_FEAT_SET_EGRESS_DATA_FORMAT |
+			     VX_FEAT_SET_INGRESS_DATA_FORMAT;
+		break;
+	case VX_EXT_SET_MRU:
+		vx_rmnet_mru = ext.u.data;
+		return 0;
+	case VX_EXT_GET_MRU:
+		ext.u.data = vx_rmnet_mru;
+		break;
+	case VX_EXT_GET_EPID:
+		ext.u.data = 1;
+		break;
+	case VX_EXT_GET_SG_SUPPORT:
+		ext.u.data = 0;
+		break;
+	case VX_EXT_GET_DRIVER_NAME:
+		memset(ext.u.if_name, 0, sizeof(ext.u.if_name));
+		strscpy((char *)ext.u.if_name, netdev->name,
+			sizeof(ext.u.if_name));
+		break;
+	case VX_EXT_GET_EP_PAIR:
+		ext.u.ep_pair.consumer_pipe_num = priv->tx->endpoint_id;
+		ext.u.ep_pair.producer_pipe_num = priv->rx->endpoint_id;
+		break;
+	case VX_EXT_ADD_MUX_CHANNEL:
+		ext.u.mux.vchannel_name[IFNAMSIZ - 1] = '\0';
+		netdev_info(netdev, "VX rmnet mux %u -> %s\n",
+			    ext.u.mux.mux_id, ext.u.mux.vchannel_name);
+		return 0;
+	default:
+		/* SET_*_DATA_FORMAT, agregación, XLAT, OFFLOAD, etc. */
+		return 0;
+	}
+
+	return copy_to_user(data, &ext, sizeof(ext)) ? -EFAULT : 0;
+}
+
 static const struct net_device_ops ipa_modem_ops = {
 	.ndo_open	= ipa_open,
 	.ndo_stop	= ipa_stop,
 	.ndo_start_xmit	= ipa_start_xmit,
+	.ndo_siocdevprivate = vx_ipa_siocdevprivate,
 };
 
 /** ipa_modem_netdev_setup() - netdev setup function for the modem */
@@ -407,7 +551,10 @@ int ipa_modem_stop(struct ipa *ipa)
 	return 0;
 }
 
-/* Treat a "clean" modem stop the same as a crash */
+/* Treat a "clean" modem stop the same as a crash.
+ * sweet: los pasos se anotan (solo al caer el módem) para que la caja negra
+ * diga dónde se quedó si el teléfono se reinicia aquí.
+ */
 static void ipa_modem_crashed(struct ipa *ipa)
 {
 	struct device *dev = ipa->dev;
@@ -422,30 +569,37 @@ static void ipa_modem_crashed(struct ipa *ipa)
 		goto out_power_put;
 	}
 
+	dev_info(dev, "sweet: caída del módem, paso 1/6: parar canales\n");
 	ipa_endpoint_modem_pause_all(ipa, true);
 
 	ipa_endpoint_modem_hol_block_clear_all(ipa);
 
+	dev_info(dev, "sweet: caída del módem, paso 2/6: tablas\n");
 	ipa_table_reset(ipa, true);
 
 	ret = ipa_table_hash_flush(ipa);
 	if (ret)
 		dev_err(dev, "error %d flushing hash caches\n", ret);
 
+	dev_info(dev, "sweet: caída del módem, paso 3/6: excepciones\n");
 	ret = ipa_endpoint_modem_exception_reset_all(ipa);
 	if (ret)
 		dev_err(dev, "error %d resetting exception endpoint\n", ret);
 
 	ipa_endpoint_modem_pause_all(ipa, false);
 
+	dev_info(dev, "sweet: caída del módem, paso 4/6: quitar rmnet_ipa0\n");
 	ret = ipa_modem_stop(ipa);
 	if (ret)
 		dev_err(dev, "error %d stopping modem\n", ret);
 
 	/* Now prepare for the next modem boot */
+	dev_info(dev, "sweet: caída del módem, paso 5/6: memoria\n");
 	ret = ipa_mem_zero_modem(ipa);
 	if (ret)
 		dev_err(dev, "error %d zeroing modem memory regions\n", ret);
+
+	dev_info(dev, "sweet: caída del módem, paso 6/6: listo\n");
 
 out_power_put:
 	pm_runtime_mark_last_busy(dev);

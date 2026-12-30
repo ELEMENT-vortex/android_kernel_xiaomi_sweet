@@ -75,7 +75,7 @@ void ipa_interrupt_irq_enable(struct ipa *ipa);
  *
  * This disables the IPA interrupt line
  */
-void ipa_interrupt_irq_disable(struct ipa *ipa);
+int ipa_interrupt_irq_disable(struct ipa *ipa);
 
 /**
  * ipa_interrupt_config() - Configure IPA interrupts

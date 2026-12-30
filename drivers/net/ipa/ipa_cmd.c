@@ -6,8 +6,10 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/completion.h>
 #include <linux/device.h>
 #include <linux/dma-direction.h>
+#include <linux/jiffies.h>
 #include <linux/types.h>
 
 #include "gsi.h"
@@ -616,7 +618,10 @@ u32 ipa_cmd_pipeline_clear_count(void)
 
 void ipa_cmd_pipeline_clear_wait(struct ipa *ipa)
 {
-	wait_for_completion(&ipa->completion);
+	/* sweet: con límite; si el módem cayó, la etiqueta puede no volver */
+	if (!wait_for_completion_timeout(&ipa->completion,
+					 msecs_to_jiffies(2000)))
+		dev_err(ipa->dev, "sweet: vaciado del IPA sin completar tras 2 s\n");
 }
 
 /* Allocate a transaction for the command TX endpoint */

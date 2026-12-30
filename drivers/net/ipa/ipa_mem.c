@@ -43,6 +43,14 @@ const struct ipa_mem *ipa_mem_find(struct ipa *ipa, enum ipa_mem_id mem_id)
 }
 
 /* Add an immediate command to a transaction that zeroes a memory region */
+/*
+ * sweet (sm7150): ancho de la máscara DMA de la IPA. Con el SMMU en bypass
+ * (dominio identidad, como qcom,smmu-s1-bypass en 4.14) el anillo de TRE
+ * quedaba por encima de 4 GB y el GSI respondía GSI_INVALID_TRE.
+ */
+static unsigned int vx_dma_bits = 64;
+module_param(vx_dma_bits, uint, 0444);
+
 static void
 ipa_mem_zero_region_add(struct gsi_trans *trans, enum ipa_mem_id mem_id)
 {
@@ -473,10 +481,16 @@ static int ipa_imem_init(struct ipa *ipa, unsigned long addr, size_t size)
 	size = PAGE_ALIGN(size + addr - phys);
 	iova = phys;	/* We just want a direct mapping */
 
-	ret = iommu_map(domain, iova, phys, size, IOMMU_READ | IOMMU_WRITE,
-			GFP_KERNEL);
-	if (ret)
-		return ret;
+	/*
+	 * sweet: con dominio identidad (S1 bypass, como el IPA de msm-4.14
+	 * en sm7150) la dirección física ya es la IOVA: no hay nada que mapear.
+	 */
+	if (domain->type != IOMMU_DOMAIN_IDENTITY) {
+		ret = iommu_map(domain, iova, phys, size,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (ret)
+			return ret;
+	}
 
 	ipa->imem_iova = iova;
 	ipa->imem_size = size;
@@ -493,7 +507,9 @@ static void ipa_imem_exit(struct ipa *ipa)
 		return;
 
 	domain = iommu_get_domain_for_dev(dev);
-	if (domain) {
+	if (domain && domain->type == IOMMU_DOMAIN_IDENTITY) {
+		/* sweet: nada mapeado con dominio identidad */
+	} else if (domain) {
 		size_t size;
 
 		size = iommu_unmap(domain, ipa->imem_iova, ipa->imem_size);
@@ -580,10 +596,16 @@ static int ipa_smem_init(struct ipa *ipa, size_t size)
 	size = PAGE_ALIGN(size + addr - phys);
 	iova = phys;	/* We just want a direct mapping */
 
-	ret = iommu_map(domain, iova, phys, size, IOMMU_READ | IOMMU_WRITE,
-			GFP_KERNEL);
-	if (ret)
-		return ret;
+	/*
+	 * sweet: con dominio identidad (S1 bypass, como el IPA de msm-4.14
+	 * en sm7150) la dirección física ya es la IOVA: no hay nada que mapear.
+	 */
+	if (domain->type != IOMMU_DOMAIN_IDENTITY) {
+		ret = iommu_map(domain, iova, phys, size,
+				IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+		if (ret)
+			return ret;
+	}
 
 	ipa->smem_iova = iova;
 	ipa->smem_size = size;
@@ -597,7 +619,9 @@ static void ipa_smem_exit(struct ipa *ipa)
 	struct iommu_domain *domain;
 
 	domain = iommu_get_domain_for_dev(dev);
-	if (domain) {
+	if (domain && domain->type == IOMMU_DOMAIN_IDENTITY) {
+		/* sweet: nada mapeado con dominio identidad */
+	} else if (domain) {
 		size_t size;
 
 		size = iommu_unmap(domain, ipa->smem_iova, ipa->smem_size);
@@ -634,7 +658,7 @@ int ipa_mem_init(struct ipa *ipa, struct platform_device *pdev,
 	if (!ipa_table_mem_valid(ipa, true))
 		return -EINVAL;
 
-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(vx_dma_bits));
 	if (ret) {
 		dev_err(dev, "error %d setting DMA mask\n", ret);
 		return ret;

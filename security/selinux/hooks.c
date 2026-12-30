@@ -6160,6 +6160,25 @@ static int nlmsg_sock_has_extended_perms(struct sock *sk, u32 perms, u16 nlmsg_t
 	if (sock_skip_has_perm(sksec->sid))
 		return 0;
 
+	/*
+	 * sweet: vendor policy written for kernels without netlink_xperm
+	 * (sweet: Android 11 vendor, kernel 4.14) only grants nlmsg_write on
+	 * route sockets (netmgrd: RTM_NEWLINK, RTM_NEWQDISC for rmnet).  With
+	 * the platform policy enabling netlink_xperm those writes are denied.
+	 * Accept route *writes* the legacy policy allows; reads keep the
+	 * xperm checks (AOSP restricts e.g. RTM_GETNEIGH for apps).
+	 */
+	if (sksec->sclass == SECCLASS_NETLINK_ROUTE_SOCKET) {
+		u32 lperm;
+		struct av_decision avd;
+
+		if (!selinux_nlmsg_route_legacy_perm(nlmsg_type, &lperm) &&
+		    lperm == NETLINK_ROUTE_SOCKET__NLMSG_WRITE &&
+		    !avc_has_perm_noaudit(current_sid(), sksec->sid,
+					  sksec->sclass, lperm, 0, &avd))
+			return 0;
+	}
+
 	ad.type = LSM_AUDIT_DATA_NLMSGTYPE;
 	ad.u.nlmsg_type = nlmsg_type;
 

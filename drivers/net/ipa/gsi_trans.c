@@ -6,7 +6,11 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/completion.h>
+#include <linux/device.h>
 #include <linux/dma-direction.h>
+#include <linux/jiffies.h>
+#include <linux/moduleparam.h>
 #include <linux/refcount.h>
 #include <linux/scatterlist.h>
 #include <linux/types.h>
@@ -609,6 +613,15 @@ void gsi_trans_commit(struct gsi_trans *trans, bool ring_db)
 		gsi_trans_free(trans);
 }
 
+/*
+ * sweet: tiempo máximo de espera de una orden inmediata (0 = sin límite, como
+ * upstream). Solo se agota si el IPA dejó de responder, p. ej. al caer el
+ * módem: se avisa y se sigue en vez de dejar bloqueada su recuperación. La
+ * transacción conserva la referencia del anillo y se libera al completarse.
+ */
+static unsigned int vx_cmd_ms = 2000;
+module_param(vx_cmd_ms, uint, 0644);
+
 /* Commit a GSI transaction and wait for it to complete */
 void gsi_trans_commit_wait(struct gsi_trans *trans)
 {
@@ -619,7 +632,13 @@ void gsi_trans_commit_wait(struct gsi_trans *trans)
 
 	__gsi_trans_commit(trans, true);
 
-	wait_for_completion(&trans->completion);
+	if (!vx_cmd_ms)
+		wait_for_completion(&trans->completion);
+	else if (!wait_for_completion_timeout(&trans->completion,
+					      msecs_to_jiffies(vx_cmd_ms)))
+		dev_err(trans->gsi->dev,
+			"sweet: orden al IPA sin completar tras %u ms (canal %u)\n",
+			vx_cmd_ms, trans->channel_id);
 
 out_trans_free:
 	gsi_trans_free(trans);

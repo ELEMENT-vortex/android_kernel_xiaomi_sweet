@@ -807,6 +807,17 @@ static struct gsi_trans *gsi_channel_trans_last(struct gsi_channel *channel)
 }
 
 /* Wait for transaction activity on a channel to complete */
+/*
+ * sweet: la espera era sin límite. Medido en el sweet: el runtime suspend
+ * del IPA se quedaba minutos aquí (una transacción hacia el módem que no se
+ * completa) y, como pm_wq es congelable, ninguna suspensión del sistema
+ * llegaba a congelar las tareas («wq_busy=1», pm_runtime_work de 1e40000.ipa).
+ * Con tiempo máximo se para el canal igual (los TRE pendientes siguen en el
+ * anillo y se procesan al reanudar); la referencia propia se suelta.
+ */
+static unsigned int vx_quiesce_ms = 1000;
+module_param(vx_quiesce_ms, uint, 0644);
+
 static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
 {
 	struct gsi_trans *trans;
@@ -814,7 +825,14 @@ static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
 	/* Get the last transaction, and wait for it to complete */
 	trans = gsi_channel_trans_last(channel);
 	if (trans) {
-		wait_for_completion(&trans->completion);
+		if (!vx_quiesce_ms)
+			wait_for_completion(&trans->completion);
+		else if (!wait_for_completion_timeout(&trans->completion,
+				msecs_to_jiffies(vx_quiesce_ms)))
+			dev_warn(channel->gsi->dev,
+				 "sweet: canal %u (%s): transacción sin completar tras %u ms; se para igual\n",
+				 gsi_channel_id(channel),
+				 channel->toward_ipa ? "TX" : "RX", vx_quiesce_ms);
 		gsi_trans_free(trans);
 	}
 }
@@ -1171,6 +1189,40 @@ static void gsi_isr_evt_ctrl(struct gsi *gsi)
 	}
 }
 
+/*
+ * sweet (diagnóstico IPA sm7150): ante un error global de canal vuelca el
+ * contexto del canal (CNTXT_0..7: tipo/estado, longitud, base, RP, WP) y las
+ * TRE en torno al RP, para ver qué TRE rechaza el GSI (GSI_INVALID_TRE).
+ */
+static void vx_gsi_dump_channel(struct gsi *gsi, u32 channel_id)
+{
+	const struct reg *reg = gsi_reg(gsi, CH_C_CNTXT_0);
+	struct gsi_ring *ring;
+	u32 c[8], base, idx, i;
+
+	if (channel_id >= GSI_CHANNEL_COUNT_MAX)
+		return;
+	base = reg_n_offset(reg, channel_id);
+	for (i = 0; i < 8; i++)
+		c[i] = ioread32(gsi->virt + base + 4 * i);
+	ring = &gsi->channel[channel_id].tre_ring;
+	dev_err(gsi->dev, "VXGSI ch%u cntxt %08x %08x %08x %08x rp %08x%08x wp %08x%08x\n",
+		channel_id, c[0], c[1], c[2], c[3], c[5], c[4], c[7], c[6]);
+	if (!ring->virt || !ring->count)
+		return;
+	dev_err(gsi->dev, "VXGSI ring addr %pad count %u index %u\n",
+		&ring->addr, ring->count, ring->index);
+	idx = ((c[4] - lower_32_bits(ring->addr)) / GSI_RING_ELEMENT_SIZE) %
+	      ring->count;
+	for (i = 0; i < 4; i++) {
+		u32 j = (idx + ring->count - 1 + i) % ring->count;
+		const u32 *t = ring->virt + j * GSI_RING_ELEMENT_SIZE;
+
+		dev_err(gsi->dev, "VXGSI tre[%u] %08x %08x %08x %08x\n",
+			j, t[0], t[1], t[2], t[3]);
+	}
+}
+
 /* Global channel error interrupt handler */
 static void
 gsi_isr_glob_chan_err(struct gsi *gsi, u32 err_ee, u32 channel_id, u32 code)
@@ -1184,6 +1236,7 @@ gsi_isr_glob_chan_err(struct gsi *gsi, u32 err_ee, u32 channel_id, u32 code)
 	/* Report, but otherwise ignore all other error codes */
 	dev_err(gsi->dev, "channel %u global error ee 0x%08x code 0x%08x\n",
 		channel_id, err_ee, code);
+	vx_gsi_dump_channel(gsi, channel_id);
 }
 
 /* Global event error interrupt handler */

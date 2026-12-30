@@ -87,10 +87,16 @@ static DEFINE_IDR(genl_fam_idr);
  * did the same thing as the VFS quota code (maybe copied?)
  * These IDs can be joined only after the family that owns them
  * is registered.
+ * Bit 31 is the group the Qualcomm data services (netmgrd, qcrild,
+ * imsdatadaemon) use to talk to each other. No family may get it, so
+ * joining it cannot expose the notifications of one, see genl_bind().
  */
+#define GENL_GRP_QCOM_NETMGR	31
+
 static unsigned long mc_group_start = 0x3 | BIT(GENL_ID_CTRL) |
 				      BIT(GENL_ID_VFS_DQUOT) |
-				      BIT(GENL_ID_PMCRAID);
+				      BIT(GENL_ID_PMCRAID) |
+				      BIT(GENL_GRP_QCOM_NETMGR);
 static unsigned long *mc_groups = &mc_group_start;
 static unsigned long mc_groups_longs = 1;
 
@@ -1829,6 +1835,10 @@ static int genl_bind(struct net *net, int group)
 	const struct genl_family *family;
 	unsigned int id;
 	int ret = -ENOENT;
+
+	/* Userspace only, never given to a family */
+	if (group == GENL_GRP_QCOM_NETMGR)
+		return 0;
 
 	down_read(&cb_lock);
 
