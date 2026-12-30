@@ -405,6 +405,7 @@ enum {
 };
 
 enum aw88261_id {
+	AW88263S_CHIP_ID = 0x2032,
 	AW88261_CHIP_ID = 0x2113,
 };
 
@@ -448,6 +449,9 @@ struct aw88261 {
 	unsigned int amppd_st;
 
 	bool phase_sync;
+	unsigned int vx_rate;
+	unsigned int vx_bits;
+	unsigned int vx_width;
 };
 
 #endif

@@ -2299,7 +2299,7 @@ static int tx_macro_probe(struct platform_device *pdev)
 		}
 	}
 
-	tx->regmap = devm_regmap_init_mmio(dev, base, &tx_regmap_config);
+	tx->regmap = vx_lpass_macro_regmap(dev, base, &tx_regmap_config);
 	if (IS_ERR(tx->regmap)) {
 		ret = PTR_ERR(tx->regmap);
 		goto err;
@@ -2366,10 +2366,13 @@ static int tx_macro_probe(struct platform_device *pdev)
 
 	ret = tx_macro_register_mclk_output(tx);
 	if (ret)
-		goto err_clkout;
+		goto err_rpm;
 
 	return 0;
 
+err_rpm:
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 err_clkout:
 	clk_disable_unprepare(tx->fsgen);
 err_fsgen:
@@ -2389,12 +2392,25 @@ err:
 static void tx_macro_remove(struct platform_device *pdev)
 {
 	struct tx_macro *tx = dev_get_drvdata(&pdev->dev);
+	bool suspended;
 
-	clk_disable_unprepare(tx->macro);
-	clk_disable_unprepare(tx->dcodec);
-	clk_disable_unprepare(tx->mclk);
-	clk_disable_unprepare(tx->npl);
-	clk_disable_unprepare(tx->fsgen);
+	/* sweet: equilibrar pm_runtime_enable() para poder re-sondear */
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	/* si runtime suspend ya apagó sus relojes, no se apagan otra vez */
+	suspended = pm_runtime_status_suspended(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+
+	if (!suspended)
+		clk_disable_unprepare(tx->macro);
+	if (!suspended)
+		clk_disable_unprepare(tx->dcodec);
+	if (!suspended)
+		clk_disable_unprepare(tx->mclk);
+	if (!suspended)
+		clk_disable_unprepare(tx->npl);
+	if (!suspended)
+		clk_disable_unprepare(tx->fsgen);
 
 	lpass_macro_pds_exit(tx->pds);
 }
@@ -2409,11 +2425,13 @@ static int tx_macro_runtime_suspend(struct device *dev)
 	clk_disable_unprepare(tx->fsgen);
 	clk_disable_unprepare(tx->npl);
 	clk_disable_unprepare(tx->mclk);
+	clk_disable_unprepare(tx->dcodec);
+	clk_disable_unprepare(tx->macro);
 
 	return 0;
 }
 
-static int tx_macro_runtime_resume(struct device *dev)
+static int __tx_macro_runtime_resume(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
 	int ret;
@@ -2445,6 +2463,36 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(tx->mclk);
 
+	return ret;
+}
+
+/*
+ * sweet: los votos HW de LPASS (macro/dcodec) se tomaban en probe y no se
+ * soltaban nunca: el núcleo LPASS seguía encendido y el ADSP no entraba
+ * nunca en reposo (qcom_stats adsp Count 0, sin aosd/cxsd). Se votan al
+ * reanudar (antes de MCLK) y se sueltan al suspender, como hacía bolero en
+ * 4.14. Los consumidores del reloj de salida (SoundWire) reanudan el macro.
+ */
+static int tx_macro_runtime_resume(struct device *dev)
+{
+	struct tx_macro *m = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(m->macro);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(m->dcodec);
+	if (ret)
+		goto err_dcodec;
+	ret = __tx_macro_runtime_resume(dev);
+	if (ret)
+		goto err_resume;
+	return 0;
+
+err_resume:
+	clk_disable_unprepare(m->dcodec);
+err_dcodec:
+	clk_disable_unprepare(m->macro);
 	return ret;
 }
 

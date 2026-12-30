@@ -418,6 +418,8 @@ struct snd_soc_dai_driver {
 	unsigned int symmetric_rate:1;
 	unsigned int symmetric_channels:1;
 	unsigned int symmetric_sample_bits:1;
+	/* sweet: se abre aunque no tenga backend; ver vx_fe_abre_sin_be() */
+	unsigned int vx_abre_sin_be:1;
 };
 
 /* for Playback/Capture */
@@ -559,7 +561,7 @@ static inline void *snd_soc_dai_get_drvdata(struct snd_soc_dai *dai)
 static inline int snd_soc_dai_set_stream(struct snd_soc_dai *dai,
 					 void *stream, int direction)
 {
-	if (dai->driver->ops->set_stream)
+	if (dai->driver->ops && dai->driver->ops->set_stream)
 		return dai->driver->ops->set_stream(dai, stream, direction);
 	else
 		return -ENOTSUPP;

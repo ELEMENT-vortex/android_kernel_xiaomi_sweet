@@ -3031,7 +3031,8 @@ static const struct snd_kcontrol_new rx_macro_snd_controls[] = {
 	SOC_SINGLE_EXT("RX_HPH HD2 Mode Switch", SND_SOC_NOPM, 0, 1, 0,
 		rx_macro_get_hph_hd2_mode, rx_macro_put_hph_hd2_mode),
 
-	SOC_ENUM_EXT("RX_HPH PWR Mode", rx_macro_hph_pwr_mode_enum,
+	/* sweet: con el nombre del 4.14, que es el que ponen las ROM */
+	SOC_ENUM_EXT("RX_HPH_PWR_MODE", rx_macro_hph_pwr_mode_enum,
 		rx_macro_get_hph_pwr_mode, rx_macro_put_hph_pwr_mode),
 
 	SOC_SINGLE_EXT("RX_Softclip Switch", SND_SOC_NOPM, 0, 1, 0,
@@ -3862,7 +3863,7 @@ static int rx_macro_probe(struct platform_device *pdev)
 	reg_config->reg_defaults = reg_defaults;
 	reg_config->num_reg_defaults = def_count;
 
-	rx->regmap = devm_regmap_init_mmio(dev, base, reg_config);
+	rx->regmap = vx_lpass_macro_regmap(dev, base, reg_config);
 	if (IS_ERR(rx->regmap))
 		return PTR_ERR(rx->regmap);
 
@@ -3920,10 +3921,13 @@ static int rx_macro_probe(struct platform_device *pdev)
 
 	ret = rx_macro_register_mclk_output(rx);
 	if (ret)
-		goto err_clkout;
+		goto err_rpm;
 
 	return 0;
 
+err_rpm:
+	pm_runtime_disable(dev);
+	pm_runtime_set_suspended(dev);
 err_clkout:
 	clk_disable_unprepare(rx->fsgen);
 err_fsgen:
@@ -3941,12 +3945,25 @@ err_dcodec:
 static void rx_macro_remove(struct platform_device *pdev)
 {
 	struct rx_macro *rx = dev_get_drvdata(&pdev->dev);
+	bool suspended;
 
-	clk_disable_unprepare(rx->mclk);
-	clk_disable_unprepare(rx->npl);
-	clk_disable_unprepare(rx->fsgen);
-	clk_disable_unprepare(rx->macro);
-	clk_disable_unprepare(rx->dcodec);
+	/* sweet: equilibrar pm_runtime_enable() para poder re-sondear */
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	/* si runtime suspend ya apagó sus relojes, no se apagan otra vez */
+	suspended = pm_runtime_status_suspended(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+
+	if (!suspended)
+		clk_disable_unprepare(rx->mclk);
+	if (!suspended)
+		clk_disable_unprepare(rx->npl);
+	if (!suspended)
+		clk_disable_unprepare(rx->fsgen);
+	if (!suspended)
+		clk_disable_unprepare(rx->macro);
+	if (!suspended)
+		clk_disable_unprepare(rx->dcodec);
 }
 
 static const struct of_device_id rx_macro_dt_match[] = {
@@ -3980,11 +3997,13 @@ static int rx_macro_runtime_suspend(struct device *dev)
 	clk_disable_unprepare(rx->fsgen);
 	clk_disable_unprepare(rx->npl);
 	clk_disable_unprepare(rx->mclk);
+	clk_disable_unprepare(rx->dcodec);
+	clk_disable_unprepare(rx->macro);
 
 	return 0;
 }
 
-static int rx_macro_runtime_resume(struct device *dev)
+static int __rx_macro_runtime_resume(struct device *dev)
 {
 	struct rx_macro *rx = dev_get_drvdata(dev);
 	int ret;
@@ -4015,6 +4034,36 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(rx->mclk);
 
+	return ret;
+}
+
+/*
+ * sweet: los votos HW de LPASS (macro/dcodec) se tomaban en probe y no se
+ * soltaban nunca: el núcleo LPASS seguía encendido y el ADSP no entraba
+ * nunca en reposo (qcom_stats adsp Count 0, sin aosd/cxsd). Se votan al
+ * reanudar (antes de MCLK) y se sueltan al suspender, como hacía bolero en
+ * 4.14. Los consumidores del reloj de salida (SoundWire) reanudan el macro.
+ */
+static int rx_macro_runtime_resume(struct device *dev)
+{
+	struct rx_macro *m = dev_get_drvdata(dev);
+	int ret;
+
+	ret = clk_prepare_enable(m->macro);
+	if (ret)
+		return ret;
+	ret = clk_prepare_enable(m->dcodec);
+	if (ret)
+		goto err_dcodec;
+	ret = __rx_macro_runtime_resume(dev);
+	if (ret)
+		goto err_resume;
+	return 0;
+
+err_resume:
+	clk_disable_unprepare(m->dcodec);
+err_dcodec:
+	clk_disable_unprepare(m->macro);
 	return ret;
 }
 

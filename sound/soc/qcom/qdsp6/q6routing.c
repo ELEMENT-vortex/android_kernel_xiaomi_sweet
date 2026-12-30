@@ -22,6 +22,8 @@
 #include "q6afe.h"
 #include "q6asm.h"
 #include "q6adm.h"
+#include "q6cal.h"
+#include "q6core.h"
 #include "q6routing.h"
 
 #define DRV_NAME "q6routing-component"
@@ -339,14 +341,40 @@ struct session_data {
 	struct q6copp *copps[MAX_COPPS_PER_PORT];
 };
 
+/*
+ * sweet: qué calibración toca a cada frontend, según la HAL («Audio Stream N
+ * App Type Cfg»): con dos sonidos a la vez, cada uno lleva la suya.
+ */
+struct app_type_cfg {
+	int app_type;
+	int acdb_id;
+	int sample_rate;
+	u32 orden;
+};
+
 struct msm_routing_data {
 	struct session_data sessions[MAX_SESSIONS];
+	struct app_type_cfg app_cfg[MAX_SESSIONS][SNDRV_PCM_STREAM_LAST + 1];
+	u32 app_orden;
+	int ec_ref;		/* índice de «AUDIO_REF_EC_ULn MUX» */
+	bool instance_id;
 	struct session_data port_data[AFE_MAX_PORTS];
 	struct device *dev;
 	struct mutex lock;
 };
 
 static struct msm_routing_data *routing_data;
+
+/* Puertos que la HAL puede poner de referencia de eco; nombres del 4.14 */
+static const char * const ec_ref_text[] = {
+	"None", "I2S_RX", "SEC_MI2S_RX", "TERT_MI2S_RX", "QUAT_MI2S_RX",
+	"WSA_CDC_DMA_RX_0", "RX_CDC_DMA_RX_0", "USB_AUDIO_RX", "DISPLAY_PORT",
+};
+
+static const int ec_ref_port[ARRAY_SIZE(ec_ref_text)] = {
+	-1, PRIMARY_MI2S_RX, SECONDARY_MI2S_RX, TERTIARY_MI2S_RX, QUATERNARY_MI2S_RX,
+	WSA_CODEC_DMA_RX_0, RX_CODEC_DMA_RX_0, USB_RX, DISPLAY_PORT_RX,
+};
 
 /**
  * q6routing_stream_open() - Register a new stream for route setup
@@ -361,7 +389,7 @@ static struct msm_routing_data *routing_data;
 int q6routing_stream_open(int fedai_id, int perf_mode,
 			   int stream_id, int stream_type)
 {
-	int j, topology, num_copps = 0;
+	int j, topology, app_type, acdb_id, num_copps = 0;
 	struct route_payload payload;
 	struct q6copp *copp;
 	int copp_idx;
@@ -390,11 +418,37 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	session->bits_per_sample = pdata->bits_per_sample;
 
 	payload.num_copps = 0; /* only RX needs to use payload */
-	topology = NULL_COPP_TOPOLOGY;
+
+	/* sweet: la topología de la ROM para este sonido y este dispositivo */
+	app_type = routing_data->app_cfg[stream_id - 1][stream_type].app_type;
+	acdb_id = routing_data->app_cfg[stream_id - 1][stream_type].acdb_id;
+	topology = q6cal_adm_topology(session->path_type == ADM_PATH_PLAYBACK ?
+				      Q6CAL_RX : Q6CAL_TX, &app_type, &acdb_id);
+	/* Las de 0x1xxxxxxx las trae la ROM: sin registrarlas, el DSP no las conoce */
+	if (topology < 0 ||
+	    (topology >= 0x10000000 && q6core_register_topologies())) {
+		topology = NULL_COPP_TOPOLOGY;
+		app_type = 0;
+		acdb_id = 0;
+	}
+
 	copp = q6adm_open(routing_data->dev, session->port_id,
 			      session->path_type, session->sample_rate,
 			      session->channels, topology, perf_mode,
-			      session->bits_per_sample, 0, 0);
+			      session->bits_per_sample, app_type, acdb_id,
+			      ec_ref_port[routing_data->ec_ref]);
+	if (IS_ERR_OR_NULL(copp) && topology != NULL_COPP_TOPOLOGY) {
+		dev_warn(routing_data->dev,
+			 "MultiMedia%d acdb %d app %d: topología 0x%x rechazada, sigue sin ella\n",
+			 stream_id, acdb_id, app_type, topology);
+		topology = NULL_COPP_TOPOLOGY;
+		copp = q6adm_open(routing_data->dev, session->port_id,
+				  session->path_type, session->sample_rate,
+				  session->channels, topology, perf_mode,
+				  session->bits_per_sample, 0, 0, -1);
+	}
+	q6cal_info(routing_data->dev, "MultiMedia%d puerto %d acdb %d app %d: topología 0x%x\n",
+		stream_id, session->port_id, acdb_id, app_type, topology);
 
 	if (IS_ERR_OR_NULL(copp)) {
 		mutex_unlock(&routing_data->lock);
@@ -417,11 +471,129 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 		q6adm_matrix_map(routing_data->dev, session->path_type,
 				 payload, perf_mode);
 	}
+	q6adm_send_cal(routing_data->dev, copp, session->path_type);
 	mutex_unlock(&routing_data->lock);
 
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_open);
+
+/**
+ * q6routing_port_acdb() - dispositivo de la HAL que suena por un puerto
+ *
+ * Return: su acdb_id; 0 si ningún frontend con calibración va a ese puerto.
+ */
+int q6routing_port_acdb(int port_id)
+{
+	const struct app_type_cfg *cfg;
+	u32 orden = 0;
+	int i, j, acdb_id = 0;
+
+	if (!routing_data)
+		return 0;
+
+	for (i = 0; i < MAX_SESSIONS; i++) {
+		if (READ_ONCE(routing_data->sessions[i].port_id) != port_id)
+			continue;
+		for (j = 0; j <= SNDRV_PCM_STREAM_LAST; j++) {
+			cfg = &routing_data->app_cfg[i][j];
+			if (cfg->orden > orden) {
+				orden = cfg->orden;
+				acdb_id = cfg->acdb_id;
+			}
+		}
+	}
+	return acdb_id;
+}
+EXPORT_SYMBOL_GPL(q6routing_port_acdb);
+
+/* Como en el 4.14: 128 enteros, de los que valen app_type, acdb_id y frecuencia */
+static int q6routing_app_type_info(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 128;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = INT_MAX;
+	return 0;
+}
+
+static struct app_type_cfg *q6routing_app_cfg(struct snd_kcontrol *kcontrol)
+{
+	return &routing_data->app_cfg[kcontrol->private_value >> 8]
+				     [kcontrol->private_value & 0xff];
+}
+
+static int q6routing_app_type_get(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct app_type_cfg *cfg;
+
+	if (!routing_data)
+		return -ENODEV;
+	cfg = q6routing_app_cfg(kcontrol);
+	ucontrol->value.integer.value[0] = cfg->app_type;
+	ucontrol->value.integer.value[1] = cfg->acdb_id;
+	ucontrol->value.integer.value[2] = cfg->sample_rate;
+	return 0;
+}
+
+static int q6routing_app_type_put(struct snd_kcontrol *kcontrol,
+				  struct snd_ctl_elem_value *ucontrol)
+{
+	struct app_type_cfg *cfg;
+
+	if (!routing_data)
+		return -ENODEV;
+	mutex_lock(&routing_data->lock);
+	cfg = q6routing_app_cfg(kcontrol);
+	cfg->app_type = ucontrol->value.integer.value[0];
+	cfg->acdb_id = ucontrol->value.integer.value[1];
+	cfg->sample_rate = ucontrol->value.integer.value[2];
+	cfg->orden = ++routing_data->app_orden;
+	mutex_unlock(&routing_data->lock);
+
+	return 1;
+}
+
+/**
+ * q6routing_add_app_type_ctls() - controles de calibración de un frontend
+ *
+ * La HAL los busca por el número de PCM (/dev/snd/pcmC0D<N>).
+ */
+int q6routing_add_app_type_ctls(struct snd_soc_pcm_runtime *rtd)
+{
+	static const char * const nombre[] = {
+		[SNDRV_PCM_STREAM_PLAYBACK] = "Audio Stream %d App Type Cfg",
+		[SNDRV_PCM_STREAM_CAPTURE] = "Audio Stream Capture %d App Type Cfg",
+	};
+	int id = snd_soc_rtd_to_cpu(rtd, 0)->driver->id;
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	struct snd_kcontrol_new ctl = {
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.name = name,
+		.info = q6routing_app_type_info,
+		.get = q6routing_app_type_get,
+		.put = q6routing_app_type_put,
+	};
+	int i, ret;
+
+	if (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_CAL) || id < 0 || id >= MAX_SESSIONS)
+		return 0;
+
+	for (i = 0; i <= SNDRV_PCM_STREAM_LAST; i++) {
+		if (!rtd->pcm->streams[i].substream)
+			continue;
+		snprintf(name, sizeof(name), nombre[i], rtd->pcm->device);
+		ctl.private_value = id << 8 | i;
+		ret = snd_ctl_add(rtd->card->snd_card, snd_ctl_new1(&ctl, NULL));
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6routing_add_app_type_ctls);
 
 static struct session_data *get_session_from_id(struct msm_routing_data *data,
 						int fedai_id)
@@ -449,9 +621,17 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 	struct session_data *session;
 	int idx;
 
+	/*
+	 * sweet: con varios frontends de reproducción (MultiMedia1/3/5/8) el
+	 * COPP del altavoz es compartido: cerrar una sesión mientras se abre
+	 * otra tiene que ir en serie.
+	 */
+	mutex_lock(&routing_data->lock);
 	session = get_session_from_id(routing_data, fedai_id);
-	if (!session)
+	if (!session) {
+		mutex_unlock(&routing_data->lock);
 		return;
+	}
 
 	for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
 		if (session->copps[idx]) {
@@ -462,6 +642,7 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 
 	session->fedai_id = -1;
 	session->copp_map = 0;
+	mutex_unlock(&routing_data->lock);
 }
 EXPORT_SYMBOL_GPL(q6routing_stream_close);
 
@@ -515,6 +696,62 @@ static int msm_routing_put_audio_mixer(struct snd_kcontrol *kcontrol,
 
 	return 1;
 }
+
+static int q6routing_ec_ref_get(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.enumerated.item[0] = routing_data->ec_ref;
+	return 0;
+}
+
+static int q6routing_ec_ref_put(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_value *ucontrol)
+{
+	unsigned int item = ucontrol->value.enumerated.item[0];
+	int cambio;
+
+	if (item >= ARRAY_SIZE(ec_ref_text))
+		return -EINVAL;
+	mutex_lock(&routing_data->lock);
+	cambio = routing_data->ec_ref != item;
+	routing_data->ec_ref = item;
+	mutex_unlock(&routing_data->lock);
+
+	return cambio;
+}
+
+static int q6routing_iid_get(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = routing_data->instance_id;
+	return 0;
+}
+
+static int q6routing_iid_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	bool valor = ucontrol->value.integer.value[0];
+	int cambio = routing_data->instance_id != valor;
+
+	routing_data->instance_id = valor;
+	return cambio;
+}
+
+static const struct soc_enum ec_ref_enum =
+	SOC_ENUM_SINGLE_EXT(ARRAY_SIZE(ec_ref_text), ec_ref_text);
+
+/* En el 4.14 la referencia de eco también era una sola para todas las capturas */
+#define EC_REF(n)	SOC_ENUM_EXT("AUDIO_REF_EC_UL" #n " MUX", ec_ref_enum, \
+				     q6routing_ec_ref_get, q6routing_ec_ref_put)
+
+static const struct snd_kcontrol_new q6routing_cal_controls[] = {
+	EC_REF(1), EC_REF(2), EC_REF(3), EC_REF(4), EC_REF(5), EC_REF(6),
+	EC_REF(8), EC_REF(9), EC_REF(10), EC_REF(16), EC_REF(17), EC_REF(18),
+	EC_REF(19), EC_REF(28), EC_REF(29),
+	/* Solo informativo: el formato se mira en los datos (q6cal_con_instancia) */
+	SOC_SINGLE_BOOL_EXT("Instance ID Support", 0, q6routing_iid_get,
+			    q6routing_iid_put),
+};
 
 static const struct snd_kcontrol_new usb_rx_mixer_controls[] = {
 	Q6ROUTING_RX_MIXERS(USB_RX) };
@@ -1102,7 +1339,10 @@ static int msm_routing_probe(struct snd_soc_component *c)
 		routing_data->sessions[i].fedai_id = -1;
 	}
 
-	return 0;
+	if (!IS_ENABLED(CONFIG_SND_SOC_QDSP6_CAL))
+		return 0;
+	return snd_soc_add_component_controls(c, q6routing_cal_controls,
+					      ARRAY_SIZE(q6routing_cal_controls));
 }
 
 static unsigned int q6routing_reg_read(struct snd_soc_component *component,

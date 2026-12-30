@@ -2499,6 +2499,19 @@ int dpcm_be_dai_prepare(struct snd_soc_pcm_runtime *fe, int stream)
 	return ret;
 }
 
+/*
+ * sweet: el 4.14 deja abrir un frontend que no llega a ningún backend y da el
+ * error después, en prepare. Este kernel lo da ya al abrir, y la HAL de audio
+ * del sweet no lo mira en la salida del ultrasonido: con los auriculares
+ * puestos el sensor de proximidad no tiene salida, pcm_open() falla y el
+ * pcm_start() siguiente tira el servicio de audio entero. Los frontends que lo
+ * piden se comportan como en el 4.14.
+ */
+static bool vx_fe_abre_sin_be(struct snd_soc_pcm_runtime *fe)
+{
+	return snd_soc_rtd_to_cpu(fe, 0)->driver->vx_abre_sin_be;
+}
+
 static int dpcm_fe_dai_prepare(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *fe = snd_soc_substream_to_rtd(substream);
@@ -2509,6 +2522,13 @@ static int dpcm_fe_dai_prepare(struct snd_pcm_substream *substream)
 	dev_dbg(fe->dev, "ASoC: prepare FE %s\n", fe->dai_link->name);
 
 	dpcm_set_fe_update_state(fe, stream, SND_SOC_DPCM_UPDATE_FE);
+
+	if (vx_fe_abre_sin_be(fe) && list_empty(&fe->dpcm[stream].be_clients)) {
+		dev_dbg(fe->dev, "ASoC: no backend DAIs enabled for %s\n",
+			fe->dai_link->name);
+		ret = -EINVAL;
+		goto out;
+	}
 
 	ret = dpcm_be_dai_prepare(fe, stream);
 	if (ret < 0)
@@ -2766,7 +2786,7 @@ static int dpcm_fe_dai_open(struct snd_pcm_substream *fe_substream)
 	dpcm_add_paths(fe, stream, &list);
 
 	/* There is no point starting up this FE if there are no BEs. */
-	if (list_empty(&fe->dpcm[stream].be_clients)) {
+	if (list_empty(&fe->dpcm[stream].be_clients) && !vx_fe_abre_sin_be(fe)) {
 		/* dev_err_once() for visibility, dev_dbg() for debugging UCM profiles. */
 		dev_err_once(fe->dev, "ASoC: no backend DAIs enabled for %s, possibly missing ALSA mixer-based routing or UCM profile\n",
 			     fe->dai_link->name);

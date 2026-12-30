@@ -23,11 +23,20 @@
 #include "q6dsp-errno.h"
 #include "q6core.h"
 #include "q6afe.h"
+#include "q6cal.h"
 
 /* AFE CMDs */
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
+#define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
+#define AFE_SERVICE_CMD_SHARED_MEM_MAP_REGIONS		0x000100EA
+#define AFE_SERVICE_CMDRSP_SHARED_MEM_MAP_REGIONS	0x000100EB
+#define AFE_PARAM_ID_SET_TOPOLOGY	0x0001025A
+/* sweet: puerto auxiliar y aviso del motor de ultrasonido de Xiaomi */
+#define AFE_PSEUDOPORT_CMD_START	0x000100CF
+#define AFE_PSEUDOPORT_CMD_STOP		0x000100D0
+#define AFE_MI_ULTRASOUND_EVENT		0x0FF10208
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
@@ -381,6 +390,8 @@ struct q6afe {
 	wait_queue_head_t wait;
 	struct list_head port_list;
 	spinlock_t port_list_lock;
+	u32 shm_handle;
+	u32 shm_gen;
 };
 
 struct afe_port_cmd_device_start {
@@ -414,6 +425,15 @@ struct afe_port_cmd_set_param_v2 {
 	u32 payload_address_lsw;
 	u32 payload_address_msw;
 	u32 mem_map_handle;
+} __packed;
+
+struct afe_port_cmd_set_param_v3 {
+	u16 port_id;
+	u16 reserved;
+	u32 payload_address_lsw;
+	u32 payload_address_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
 } __packed;
 
 struct afe_param_id_hdmi_multi_chan_audio_cfg {
@@ -961,6 +981,15 @@ static struct q6afe_port *q6afe_find_port(struct q6afe *afe, int token)
 	return ret;
 }
 
+static q6afe_us_event_fn q6afe_us_event;
+
+/* sweet: a quién se le pasan los avisos de cerca/lejos del ADSP (q6mius.c) */
+void q6afe_set_us_event(q6afe_us_event_fn fn)
+{
+	WRITE_ONCE(q6afe_us_event, fn);
+}
+EXPORT_SYMBOL_GPL(q6afe_set_us_event);
+
 static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 {
 	struct q6afe *afe = dev_get_drvdata(&adev->dev);
@@ -981,8 +1010,12 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		}
 		switch (res->opcode) {
 		case AFE_PORT_CMD_SET_PARAM_V2:
+		case AFE_PORT_CMD_SET_PARAM_V3:
+		case AFE_SERVICE_CMD_SHARED_MEM_MAP_REGIONS:
 		case AFE_PORT_CMD_DEVICE_STOP:
 		case AFE_PORT_CMD_DEVICE_START:
+		case AFE_PSEUDOPORT_CMD_START:
+		case AFE_PSEUDOPORT_CMD_STOP:
 		case AFE_SVC_CMD_SET_PARAM:
 			port = q6afe_find_port(afe, hdr->token);
 			if (port) {
@@ -1000,6 +1033,13 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		}
 	}
 		break;
+	case AFE_SERVICE_CMDRSP_SHARED_MEM_MAP_REGIONS:
+		afe->shm_handle = *(u32 *)data->payload;
+		afe->result.status = 0;
+		smp_store_release(&afe->result.opcode,
+				  AFE_SERVICE_CMD_SHARED_MEM_MAP_REGIONS);
+		wake_up(&afe->wait);
+		break;
 	case AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
 		vote_res = data->payload;
 		afe->result.opcode = hdr->opcode;
@@ -1007,6 +1047,13 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		afe->vote_result = *vote_res;
 		wake_up(&afe->wait);
 		break;
+	case AFE_MI_ULTRASOUND_EVENT: {
+		q6afe_us_event_fn fn = READ_ONCE(q6afe_us_event);
+
+		if (fn)
+			fn(data->payload, data->payload_size);
+		break;
+	}
 	default:
 		break;
 	}
@@ -1175,6 +1222,187 @@ static int q6afe_port_set_param_v2(struct q6afe_port *port, void *data,
 	kfree(pkt);
 	return ret;
 }
+
+/**
+ * q6afe_port_send_param() - Enviar un parámetro a un módulo de un puerto AFE
+ *
+ * @dev: dispositivo hijo del servicio AFE
+ * @dai_id: índice del puerto (dt-bindings/sound/qcom,q6afe.h)
+ * @module_id: módulo del ADSP
+ * @param_id: parámetro del módulo
+ * @data: contenido
+ * @size: bytes de @data, múltiplo de 4
+ *
+ * Return: 0 o un error negativo; -ENODEV si nadie tiene el puerto.
+ */
+int q6afe_port_send_param(struct device *dev, int dai_id, u32 module_id,
+			  u32 param_id, const void *data, size_t size)
+{
+	struct q6afe *afe = dev_get_drvdata(dev->parent);
+	struct q6afe_port *port = q6afe_find_port(afe, dai_id);
+	int ret;
+
+	if (!port)
+		return -ENODEV;
+
+	ret = q6afe_port_set_param_v2(port, (void *)data, param_id, module_id,
+				      size);
+	kref_put(&port->refcount, q6afe_port_free);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_send_param);
+
+static int q6afe_port_rate(const struct q6afe_port *port)
+{
+	switch (port->cfg_type) {
+	case AFE_PARAM_ID_I2S_CONFIG:
+		return port->port_cfg.i2s_cfg.sample_rate;
+	case AFE_PARAM_ID_CODEC_DMA_CONFIG:
+		return port->port_cfg.dma_cfg.sample_rate;
+	case AFE_PARAM_ID_SLIMBUS_CONFIG:
+		return port->port_cfg.slim_cfg.sample_rate;
+	case AFE_PARAM_ID_TDM_CONFIG:
+		return port->port_cfg.tdm_cfg.sample_rate;
+	case AFE_PARAM_ID_USB_AUDIO_CONFIG:
+		return port->port_cfg.usb_cfg.sample_rate;
+	default:
+		return -1;
+	}
+}
+
+static int q6afe_port_send_blob(struct q6afe_port *port, const struct q6cal_blob *b)
+{
+	struct q6afe *afe = port->afe;
+	struct {
+		struct apr_hdr hdr;
+		union {
+			struct afe_port_cmd_set_param_v2 v2;
+			struct afe_port_cmd_set_param_v3 v3;
+		};
+	} __packed cmd = {};
+	struct q6cal_map_pkt map;
+	struct q6cal_shm shm;
+	int ret;
+
+	if (b->size > U16_MAX)
+		return -E2BIG;
+	ret = q6cal_shm_begin(Q6CAL_SHM_AFE, b, &shm);
+	if (ret)
+		return ret;
+	if (afe->shm_gen != shm.gen) {
+		q6cal_map_pkt_init(&map, AFE_SERVICE_CMD_SHARED_MEM_MAP_REGIONS,
+				   AFE_CLK_TOKEN, &shm);
+		ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&map, NULL,
+				       AFE_SERVICE_CMD_SHARED_MEM_MAP_REGIONS);
+		if (ret)
+			goto out;
+		smp_rmb(); /* shm_handle, escrito antes que la respuesta */
+		afe->shm_gen = shm.gen;
+	}
+
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.hdr.token = port->token;
+	if (q6cal_con_instancia(b)) {
+		cmd.hdr.opcode = AFE_PORT_CMD_SET_PARAM_V3;
+		cmd.hdr.pkt_size = APR_HDR_SIZE + sizeof(cmd.v3);
+		cmd.v3.port_id = port->id;
+		cmd.v3.payload_address_lsw = lower_32_bits(shm.phys);
+		cmd.v3.payload_address_msw = upper_32_bits(shm.phys);
+		cmd.v3.mem_map_handle = afe->shm_handle;
+		cmd.v3.payload_size = b->size;
+	} else {
+		cmd.hdr.opcode = AFE_PORT_CMD_SET_PARAM_V2;
+		cmd.hdr.pkt_size = APR_HDR_SIZE + sizeof(cmd.v2);
+		cmd.v2.port_id = port->id;
+		cmd.v2.payload_size = b->size;
+		cmd.v2.payload_address_lsw = lower_32_bits(shm.phys);
+		cmd.v2.payload_address_msw = upper_32_bits(shm.phys);
+		cmd.v2.mem_map_handle = afe->shm_handle;
+	}
+	ret = afe_apr_send_pkt(afe, (struct apr_pkt *)&cmd, port, cmd.hdr.opcode);
+out:
+	q6cal_shm_end();
+	return ret;
+}
+
+/**
+ * q6afe_port_send_cal() - topología y ajustes de la ROM para un puerto
+ *
+ * sweet: se llama con el puerto configurado y antes de arrancarlo, como el
+ * 4.14. En el sweet, la del altavoz y el auricular es el módulo de Awinic. Sin
+ * calibración de la HAL, o si el DSP la rechaza, el puerto arranca como siempre.
+ *
+ * @port: puerto
+ * @acdb_id: dispositivo que dijo la HAL, 0 si no se sabe
+ */
+void q6afe_port_send_cal(struct q6afe_port *port, int acdb_id)
+{
+	int path = port_maps[port->token].is_rx ? Q6CAL_RX : Q6CAL_TX;
+	struct device *dev = port->afe->dev;
+	struct q6cal_blob *b;
+	__le32 topo[2];
+	int topology, ret;
+
+	topology = q6cal_afe_topology(path, acdb_id);
+	if (topology < 0)
+		return;
+	/* Las de 0x1xxxxxxx son de la ROM: sin registrarlas, el DSP no las conoce */
+	if (topology >= 0x10000000 && q6core_register_topologies())
+		return;
+
+	topo[0] = cpu_to_le32(1);	/* AFE_API_VERSION_TOPOLOGY_V1 */
+	topo[1] = cpu_to_le32(topology);
+	ret = q6afe_port_set_param_v2(port, topo, AFE_PARAM_ID_SET_TOPOLOGY,
+				      AFE_MODULE_AUDIO_DEV_INTERFACE, sizeof(topo));
+	if (ret) {
+		dev_warn(dev, "puerto 0x%x acdb %d: topología 0x%x rechazada (%d)\n",
+			 port->id, acdb_id, topology, ret);
+		return;
+	}
+
+	b = q6cal_afe_data(path, acdb_id, q6afe_port_rate(port));
+	ret = b ? q6afe_port_send_blob(port, b) : 0;
+	q6cal_info(dev, "puerto 0x%x acdb %d topología 0x%x: %zu bytes: %d\n", port->id,
+		acdb_id, topology, b ? b->size : 0, ret);
+	if (ret)
+		dev_warn(dev, "puerto 0x%x acdb %d topología 0x%x: ajustes rechazados (%d)\n",
+			 port->id, acdb_id, topology, ret);
+	q6cal_put(b);
+}
+EXPORT_SYMBOL_GPL(q6afe_port_send_cal);
+
+/**
+ * q6afe_pseudoport() - Arrancar o parar un puerto auxiliar del ADSP
+ *
+ * @dev: dispositivo hijo del servicio AFE
+ * @port_id: 0x8001 (RX) o 0x8002 (TX)
+ * @start: arrancar o parar
+ */
+int q6afe_pseudoport(struct device *dev, u16 port_id, bool start)
+{
+	struct q6afe *afe = dev_get_drvdata(dev->parent);
+	struct {
+		struct apr_hdr hdr;
+		__le16 port_id;
+		__le16 timing;	/* 1 = reloj AVTimer; en la parada, reservado */
+	} __packed cmd = {};
+
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE),
+					  APR_PKT_VER);
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.token = AFE_CLK_TOKEN;
+	cmd.hdr.opcode = start ? AFE_PSEUDOPORT_CMD_START :
+				 AFE_PSEUDOPORT_CMD_STOP;
+	cmd.port_id = cpu_to_le16(port_id);
+	cmd.timing = cpu_to_le16(start);
+
+	return afe_apr_send_pkt(afe, (struct apr_pkt *)&cmd, NULL,
+				cmd.hdr.opcode);
+}
+EXPORT_SYMBOL_GPL(q6afe_pseudoport);
 
 static int q6afe_port_set_lpass_clock(struct q6afe_port *port,
 				 struct afe_clk_cfg *cfg)
@@ -1661,8 +1889,8 @@ void q6afe_cdc_dma_port_prepare(struct q6afe_port *port,
 	dma_cfg->bit_width = cfg->bit_width;
 	dma_cfg->data_format = cfg->data_format;
 	dma_cfg->num_channels = cfg->num_channels;
-	if (!cfg->active_channels_mask)
-		dma_cfg->active_channels_mask = (1 << cfg->num_channels) - 1;
+	dma_cfg->active_channels_mask = cfg->active_channels_mask ?:
+					(1 << cfg->num_channels) - 1;
 }
 EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
 /**
@@ -1672,6 +1900,29 @@ EXPORT_SYMBOL_GPL(q6afe_cdc_dma_port_prepare);
  *
  * Return: Will be an negative on packet size on success.
  */
+static struct {
+	int rate, bits;
+} q6afe_formato[AFE_PORT_MAX];
+
+/**
+ * q6afe_port_format() - frecuencia y bits con los que arrancó un puerto
+ *
+ * sweet: la voz se conecta a un puerto ya en marcha y tiene que decirle al DSP
+ * su formato (en el 4.14 lo sabía msm-pcm-routing).
+ *
+ * @index: índice del puerto
+ * Return: 0, o -ENOENT si no ha arrancado nunca o no se conoce su formato.
+ */
+int q6afe_port_format(int index, int *rate, int *bits)
+{
+	if (index < 0 || index >= AFE_PORT_MAX || q6afe_formato[index].rate <= 0)
+		return -ENOENT;
+	*rate = q6afe_formato[index].rate;
+	*bits = q6afe_formato[index].bits;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6afe_port_format);
+
 int q6afe_port_start(struct q6afe_port *port)
 {
 	struct afe_port_cmd_device_start *start;
@@ -1725,6 +1976,15 @@ int q6afe_port_start(struct q6afe_port *port)
 	if (ret)
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);
+
+	if (port->token < AFE_PORT_MAX) {
+		q6afe_formato[port->token].rate = q6afe_port_rate(port);
+		q6afe_formato[port->token].bits =
+			port->cfg_type == AFE_PARAM_ID_I2S_CONFIG ?
+				port->port_cfg.i2s_cfg.bit_width :
+			port->cfg_type == AFE_PARAM_ID_CODEC_DMA_CONFIG ?
+				port->port_cfg.dma_cfg.bit_width : 16;
+	}
 
 	kfree(pkt);
 	return ret;
@@ -1842,6 +2102,16 @@ void q6afe_port_put(struct q6afe_port *port)
 }
 EXPORT_SYMBOL_GPL(q6afe_port_put);
 
+/*
+ * sweet (sweet): el AFE del ADSP de SM7150 no admite el voto del bloque HW
+ * DCODEC (responde 0x3 = no soportado; el callback no despierta al que espera
+ * y la macro VA fallaba con -ETIMEDOUT). El downstream 4.14 solo vota MACRO,
+ * que sí funciona y alimenta el TLMM LPI. Con vx_skip_hw_vote=1 el voto
+ * DCODEC se da por bueno sin enviarse.
+ */
+static bool vx_skip_hw_vote = true;
+module_param(vx_skip_hw_vote, bool, 0644);
+
 int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       uint32_t client_handle)
 {
@@ -1851,6 +2121,9 @@ int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	int ret = 0;
 	int pkt_size;
 	void *p;
+
+	if (vx_skip_hw_vote && hw_block_id == Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK)
+		return 0;
 
 	pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 	p = kzalloc(pkt_size, GFP_KERNEL);
@@ -1889,6 +2162,9 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	int ret = 0;
 	int pkt_size;
 	void *p;
+
+	if (vx_skip_hw_vote && hw_block_id == Q6AFE_LPASS_CORE_HW_DCODEC_BLOCK)
+		return 0;
 
 	pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 	p = kzalloc(pkt_size, GFP_KERNEL);

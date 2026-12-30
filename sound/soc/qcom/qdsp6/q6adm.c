@@ -17,6 +17,7 @@
 #include <sound/asound.h>
 #include "q6adm.h"
 #include "q6afe.h"
+#include "q6cal.h"
 #include "q6core.h"
 #include "q6dsp-common.h"
 #include "q6dsp-errno.h"
@@ -25,6 +26,16 @@
 #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
 #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
 #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
+#define ADM_CMD_SHARED_MEM_MAP_REGIONS	0x00010322
+#define ADM_CMDRSP_SHARED_MEM_MAP_REGIONS	0x00010323
+#define ADM_CMD_SET_PP_PARAMS_V5	0x00010328
+#define ADM_CMD_SET_PP_PARAMS_V6	0x0001035D
+#define VPM_TX_SM_ECNS_V2_COPP_TOPOLOGY		0x00010F89
+#define VPM_TX_VOICE_SMECNS_V2_COPP_TOPOLOGY	0x10000003
+#define VPM_TX_DM_FLUENCE_COPP_TOPOLOGY		0x00010F72
+#define VPM_TX_DM_RFECNS_COPP_TOPOLOGY		0x00010F86
+#define VPM_TX_DM_FLUENCE_EF_COPP_TOPOLOGY	0x10000005
+#define ADM_TOPOLOGY_ID_AUDIO_RX_FVSAM		0x1000FFF0
 
 #define TIMEOUT_MS 1000
 #define RESET_COPP_ID 99
@@ -45,6 +56,7 @@ struct q6copp {
 	int channels;
 	int app_type;
 	int acdb_id;
+	bool calibrado;
 
 	struct aprv2_ibasic_rsp_result_t result;
 	struct kref refcount;
@@ -63,7 +75,17 @@ struct q6adm {
 	struct aprv2_ibasic_rsp_result_t result;
 	struct mutex lock;
 	wait_queue_head_t matrix_map_wait;
+	u32 shm_handle;
+	u32 shm_gen;
 };
+
+struct q6adm_cmd_set_pp_params {
+	struct apr_hdr hdr;
+	u32 payload_addr_lsw;
+	u32 payload_addr_msw;
+	u32 mem_map_handle;
+	u32 payload_size;
+} __packed;
 
 struct q6adm_cmd_device_open_v5 {
 	u16 flags;
@@ -136,6 +158,7 @@ static int q6adm_apr_send_copp_pkt(struct q6adm *adm, struct q6copp *copp,
 		ret = wait_event_timeout(copp->wait,
 					 (copp->result.opcode == opcode),
 					 msecs_to_jiffies(TIMEOUT_MS));
+	smp_rmb(); /* con smp_store_release() de q6adm_callback() */
 
 	if (!ret) {
 		dev_err(dev, "ADM copp cmd timedout\n");
@@ -175,7 +198,9 @@ static void q6adm_free_copp(struct kref *ref)
 	unsigned long flags;
 	int ret;
 
-	ret = q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
+	/* sweet: si no llegó a abrirse, cerrar el «0» tiraría el de otro sonido */
+	ret = c->id == INVALID_COPP_ID ? 0 :
+	      q6adm_device_close(adm, c, c->afe_port, c->copp_idx);
 	if (ret < 0)
 		dev_err(adm->dev, "Failed to close copp %d\n", ret);
 
@@ -193,6 +218,7 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 	struct apr_hdr *hdr = &data->hdr;
 	struct q6copp *copp;
 	struct q6adm *adm = dev_get_drvdata(&adev->dev);
+	unsigned long flags;
 
 	if (!data->payload_size)
 		return 0;
@@ -219,6 +245,10 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		switch (result->opcode) {
 		case ADM_CMD_DEVICE_OPEN_V5:
 		case ADM_CMD_DEVICE_CLOSE_V5:
+		case ADM_CMD_SET_PP_PARAMS_V5:
+		case ADM_CMD_SET_PP_PARAMS_V6:
+			/* sweet: otra sesión puede estar quitando su COPP de la lista */
+			spin_lock_irqsave(&adm->copps_list_lock, flags);
 			list_for_each_entry(copp, &adm->copps_list, node) {
 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
 					copp->result = *result;
@@ -226,8 +256,10 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 					break;
 				}
 			}
+			spin_unlock_irqrestore(&adm->copps_list_lock, flags);
 			break;
 		case ADM_CMD_MATRIX_MAP_ROUTINGS_V5:
+		case ADM_CMD_SHARED_MEM_MAP_REGIONS:
 			adm->result = *result;
 			wake_up(&adm->matrix_map_wait);
 			break;
@@ -239,6 +271,12 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		}
 		return 0;
 	}
+	case ADM_CMDRSP_SHARED_MEM_MAP_REGIONS:
+		adm->shm_handle = *(u32 *)data->payload;
+		adm->result.status = 0;
+		smp_store_release(&adm->result.opcode, ADM_CMD_SHARED_MEM_MAP_REGIONS);
+		wake_up(&adm->matrix_map_wait);
+		break;
 	case ADM_CMDRSP_DEVICE_OPEN_V5: {
 		struct adm_cmd_rsp_device_open_v5 {
 			u32 status;
@@ -253,13 +291,15 @@ static int q6adm_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		if (open->copp_id == INVALID_COPP_ID) {
 			dev_err(&adev->dev, "Invalid coppid rxed %d\n",
 				open->copp_id);
-			copp->result.status = ADSP_EBADPARAM;
+			copp->result.status = open->status ? : ADSP_EBADPARAM;
+			copp->result.opcode = hdr->opcode;
 			wake_up(&copp->wait);
 			kref_put(&copp->refcount, q6adm_free_copp);
 			break;
 		}
-		copp->result.opcode = hdr->opcode;
+		/* sweet: el número, antes de que quien espera vea la respuesta */
 		copp->id = open->copp_id;
+		smp_store_release(&copp->result.opcode, hdr->opcode);
 		wake_up(&copp->wait);
 		kref_put(&copp->refcount, q6adm_free_copp);
 	}
@@ -292,6 +332,7 @@ static struct q6copp *q6adm_alloc_copp(struct q6adm *adm, int port_idx)
 	c->copp_idx = idx;
 	c->afe_port = port_idx;
 	c->adm = adm;
+	c->id = INVALID_COPP_ID;
 
 	init_waitqueue_head(&c->wait);
 
@@ -302,7 +343,7 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 					       int port_id, int topology,
 					       int mode, int rate,
 					       int channel_mode, int bit_width,
-					       int app_type)
+					       int app_type, int acdb_id)
 {
 	struct q6copp *c;
 	struct q6copp *ret = NULL;
@@ -313,9 +354,16 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 	list_for_each_entry(c, &adm->copps_list, node) {
 		if ((port_id == c->afe_port) && (topology == c->topology) &&
 		    (mode == c->mode) && (rate == c->rate) &&
-		    (bit_width == c->bit_width) && (app_type == c->app_type)) {
+		    (bit_width == c->bit_width) && (app_type == c->app_type) &&
+		    (acdb_id == c->acdb_id) &&
+		    /*
+		     * sweet: el COPP sigue en la lista mientras el DSP lo
+		     * cierra (refcount 0). Con varios frontends a la vez, otro
+		     * puede abrir justo entonces: no resucitarlo.
+		     */
+		    kref_get_unless_zero(&c->refcount)) {
 			ret = c;
-			kref_get(&c->refcount);
+			break;
 		}
 	}
 	spin_unlock_irqrestore(&adm->copps_list_lock, flags);
@@ -325,7 +373,8 @@ static struct q6copp *q6adm_find_matching_copp(struct q6adm *adm,
 
 static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 			     int port_id, int path, int topology,
-			     int channel_mode, int bit_width, int rate)
+			     int channel_mode, int bit_width, int rate,
+			     int ec_ref)
 {
 	struct q6adm_cmd_device_open_v5 *open;
 	int afe_port = q6afe_get_port_id(port_id);
@@ -351,6 +400,13 @@ static int q6adm_device_open(struct q6adm *adm, struct q6copp *copp,
 	open->flags = ADM_LEGACY_DEVICE_SESSION;
 	open->mode_of_operation = path;
 	open->endpoint_id_1 = afe_port;
+	/*
+	 * sweet: con las topologías de la ROM, como el 4.14: el segundo puerto
+	 * es lo que suena, para quitar el eco del micrófono; 0xFFFF, ninguno.
+	 */
+	if (topology != NULL_COPP_TOPOLOGY)
+		open->endpoint_id_2 = path == ADM_PATH_LIVE_REC && ec_ref >= 0 ?
+				      q6afe_get_port_id(ec_ref) : 0xFFFF;
 	open->topology_id = topology;
 	open->dev_num_channel = channel_mode & 0x00FF;
 	open->bit_width = bit_width;
@@ -382,12 +438,13 @@ err:
  * @bit_width: audio sample bit width
  * @app_type: Application type.
  * @acdb_id: ACDB id
+ * @ec_ref: puerto que sirve de referencia de eco a un micrófono, o negativo
  *
  * Return: Will be an negative on error or a valid copp pointer on success.
  */
 struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	       int channel_mode, int topology, int perf_mode,
-	       uint16_t bit_width, int app_type, int acdb_id)
+	       uint16_t bit_width, int app_type, int acdb_id, int ec_ref)
 {
 	struct q6adm *adm = dev_get_drvdata(dev->parent);
 	struct q6copp *copp;
@@ -399,10 +456,29 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 		return ERR_PTR(-EINVAL);
 	}
 
+	/* sweet: lo que admite cada topología de voz (adm_open() del 4.14) */
+	switch (topology) {
+	case VPM_TX_SM_ECNS_V2_COPP_TOPOLOGY:
+	case VPM_TX_DM_FLUENCE_EF_COPP_TOPOLOGY:
+		if (rate != 8000 && rate != 16000 && rate != 32000 && rate != 48000)
+			rate = 16000;
+		break;
+	case VPM_TX_DM_FLUENCE_COPP_TOPOLOGY:
+	case VPM_TX_DM_RFECNS_COPP_TOPOLOGY:
+		if (rate != 8000 && rate != 16000 && rate != 32000)
+			rate = 16000;
+		break;
+	case VPM_TX_VOICE_SMECNS_V2_COPP_TOPOLOGY:
+	case ADM_TOPOLOGY_ID_AUDIO_RX_FVSAM:
+		channel_mode = 1;
+		break;
+	}
+
 	copp = q6adm_find_matching_copp(adm, port_id, topology, perf_mode,
-				      rate, channel_mode, bit_width, app_type);
+				      rate, channel_mode, bit_width, app_type,
+				      acdb_id);
 	if (copp) {
-		dev_err(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
+		dev_dbg(dev, "Found Matching Copp 0x%x\n", copp->copp_idx);
 		return copp;
 	}
 
@@ -423,9 +499,10 @@ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
 	copp->channels = channel_mode;
 	copp->bit_width = bit_width;
 	copp->app_type = app_type;
+	copp->acdb_id = acdb_id;
 
 	ret = q6adm_device_open(adm, copp, port_id, path, topology,
-				channel_mode, bit_width, rate);
+				channel_mode, bit_width, rate, ec_ref);
 	if (ret < 0) {
 		kref_put(&copp->refcount, q6adm_free_copp);
 		return ERR_PTR(ret);
@@ -450,6 +527,104 @@ int q6adm_get_copp_id(struct q6copp *copp)
 	return copp->copp_idx;
 }
 EXPORT_SYMBOL_GPL(q6adm_get_copp_id);
+
+static int q6adm_map_shm(struct q6adm *adm, const struct q6cal_shm *shm)
+{
+	struct q6cal_map_pkt pkt;
+	int ret;
+
+	if (adm->shm_gen == shm->gen)
+		return 0;
+
+	q6cal_map_pkt_init(&pkt, ADM_CMD_SHARED_MEM_MAP_REGIONS, 0, shm);
+	mutex_lock(&adm->lock);
+	adm->result.status = 0;
+	adm->result.opcode = 0;
+	ret = apr_send_pkt(adm->apr, (struct apr_pkt *)&pkt);
+	if (ret < 0)
+		goto out;
+	ret = 0;
+	if (!wait_event_timeout(adm->matrix_map_wait,
+				adm->result.opcode == ADM_CMD_SHARED_MEM_MAP_REGIONS,
+				msecs_to_jiffies(TIMEOUT_MS)))
+		ret = -ETIMEDOUT;
+	else if (adm->result.status)
+		ret = -EINVAL;
+	else
+		adm->shm_gen = shm->gen;
+	smp_rmb(); /* shm_handle, escrito antes que la respuesta */
+out:
+	mutex_unlock(&adm->lock);
+	return ret;
+}
+
+static int q6adm_send_blob(struct q6adm *adm, struct q6copp *copp,
+			   const struct q6cal_blob *b)
+{
+	struct q6adm_cmd_set_pp_params cmd = {};
+	struct q6cal_shm shm;
+	int ret;
+
+	ret = q6cal_shm_begin(Q6CAL_SHM_ADM, b, &shm);
+	if (ret)
+		return ret;
+	ret = q6adm_map_shm(adm, &shm);
+	if (ret)
+		goto out;
+
+	cmd.hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					  APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.src_port = q6afe_get_port_id(copp->afe_port);
+	cmd.hdr.dest_port = copp->id;
+	cmd.hdr.token = copp->afe_port << 16 | copp->copp_idx;
+	cmd.hdr.opcode = q6cal_con_instancia(b) ? ADM_CMD_SET_PP_PARAMS_V6 :
+						  ADM_CMD_SET_PP_PARAMS_V5;
+	cmd.payload_addr_lsw = lower_32_bits(shm.phys);
+	cmd.payload_addr_msw = upper_32_bits(shm.phys);
+	cmd.mem_map_handle = adm->shm_handle;
+	cmd.payload_size = b->size;
+	ret = q6adm_apr_send_copp_pkt(adm, copp, (struct apr_pkt *)&cmd, 0);
+out:
+	q6cal_shm_end();
+	return ret < 0 ? ret : 0;
+}
+
+/**
+ * q6adm_send_cal() - dar a un COPP los ajustes de la ROM para su topología
+ *
+ * sweet: una vez por COPP, con la ruta ya hecha, como el 4.14. Si el DSP
+ * rechaza alguno, el sonido sigue con los ajustes de fábrica del módulo.
+ */
+void q6adm_send_cal(struct device *dev, struct q6copp *copp, int path)
+{
+	static const enum q6cal_type tipos[] = { Q6CAL_ADM_AUDPROC, Q6CAL_ADM_AUDVOL };
+	struct q6adm *adm = dev_get_drvdata(dev->parent);
+	int cal_path = path == ADM_PATH_PLAYBACK ? Q6CAL_RX : Q6CAL_TX;
+	struct q6cal_blob *b;
+	int i, ret;
+
+	if (copp->calibrado || !copp->acdb_id)
+		return;
+	copp->calibrado = true;
+
+	for (i = 0; i < ARRAY_SIZE(tipos); i++) {
+		b = q6cal_adm_data(tipos[i], cal_path, copp->app_type,
+				   copp->acdb_id, copp->rate);
+		if (!b)
+			continue;
+		ret = q6adm_send_blob(adm, copp, b);
+		q6cal_info(dev, "acdb %d app %d topología 0x%x: ajustes %d, %zu bytes: %d\n",
+			copp->acdb_id, copp->app_type, copp->topology, tipos[i],
+			b->size, ret);
+		if (ret)
+			dev_warn(dev, "acdb %d app %d topología 0x%x: ajustes %d rechazados (%d)\n",
+				 copp->acdb_id, copp->app_type, copp->topology,
+				 tipos[i], ret);
+		q6cal_put(b);
+	}
+}
+EXPORT_SYMBOL_GPL(q6adm_send_cal);
 
 /**
  * q6adm_matrix_map() - Map asm streams and afe ports using payload

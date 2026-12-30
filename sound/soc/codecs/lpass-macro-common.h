@@ -37,6 +37,11 @@ struct lpass_macro {
 	struct device *dcodec_pd;
 };
 
+struct regmap;
+struct regmap_config;
+
+struct regmap *vx_lpass_macro_regmap(struct device *dev, void __iomem *base,
+				     const struct regmap_config *config);
 struct lpass_macro *lpass_macro_pds_init(struct device *dev);
 void lpass_macro_pds_exit(struct lpass_macro *pds);
 void lpass_macro_set_codec_version(enum lpass_codec_version version);

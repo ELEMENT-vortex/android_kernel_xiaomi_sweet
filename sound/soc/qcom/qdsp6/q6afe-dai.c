@@ -15,6 +15,7 @@
 #include "q6dsp-lpass-ports.h"
 #include "q6dsp-common.h"
 #include "q6afe.h"
+#include "q6routing.h"
 
 
 struct q6afe_dai_priv_data {
@@ -434,6 +435,8 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
 	default:
 		return -EINVAL;
 	}
+
+	q6afe_port_send_cal(dai_data->port[dai->id], q6routing_port_acdb(dai->id));
 
 	rc = q6afe_port_start(dai_data->port[dai->id]);
 	if (rc < 0) {

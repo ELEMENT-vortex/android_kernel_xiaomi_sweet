@@ -197,7 +197,7 @@ struct q6afe_tdm_cfg {
 };
 
 struct q6afe_cdc_dma_cfg {
-	u16	sample_rate;
+	u32	sample_rate;
 	u16	bit_width;
 	u16	data_format;
 	u16	num_channels;
@@ -248,9 +248,11 @@ struct q6afe_port;
 
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);
+void q6afe_port_send_cal(struct q6afe_port *port, int acdb_id);
 int q6afe_port_stop(struct q6afe_port *port);
 void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);
+int q6afe_port_format(int index, int *rate, int *bits);
 void q6afe_usb_port_prepare(struct q6afe_port *port,
 			    struct q6afe_usb_cfg *cfg);
 void q6afe_hdmi_port_prepare(struct q6afe_port *port,
@@ -272,4 +274,11 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			     const char *client_name, uint32_t *client_handle);
 int q6afe_unvote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 			       uint32_t client_handle);
+
+/* sweet: proximidad por ultrasonido (q6mius.c) */
+typedef void (*q6afe_us_event_fn)(const void *payload, size_t size);
+void q6afe_set_us_event(q6afe_us_event_fn fn);
+int q6afe_port_send_param(struct device *dev, int dai_id, u32 module_id,
+			  u32 param_id, const void *data, size_t size);
+int q6afe_pseudoport(struct device *dev, u16 port_id, bool start);
 #endif /* __Q6AFE_H__ */

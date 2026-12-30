@@ -18,6 +18,26 @@
 
 #define MI2S_BCLK_RATE		1536000
 
+/*
+ * sweet (sweet): el MI2S primario de los AW88263S va a 96 kHz, 2 canales y
+ * 24 bits en ranuras de 32 (BCLK 6,144 MHz), como en el 4.14: sm6150.c empieza
+ * en S16_LE, pero la HAL de la ROM lo pone en S24_LE.
+ *
+ * No es solo calidad: con el puerto a 16 bits, la señal del módulo de
+ * ultrasonido del ADSP (q6mius.c), que debía ser inaudible, sale como ruido
+ * entre 1 y 10 kHz más fuerte que la música. Con ranuras de 32 no se oye.
+ */
+static unsigned int vx_mi2s_bits = 24;
+module_param(vx_mi2s_bits, uint, 0644);
+static unsigned int vx_mi2s_rate = 96000;
+module_param(vx_mi2s_rate, uint, 0644);
+
+static unsigned int vx_mi2s_bclk(void)
+{
+	/* Como get_mi2s_bits_per_sample(): 24 bits ocupan una ranura de 32 */
+	return vx_mi2s_rate * 2 * (vx_mi2s_bits == 16 ? 16 : 32);
+}
+
 struct sm8250_snd_data {
 	bool stream_prepared[AFE_PORT_MAX];
 	struct snd_soc_card *card;
@@ -26,7 +46,32 @@ struct sm8250_snd_data {
 	bool usb_offload_jack_setup;
 	struct snd_soc_jack dp_jack;
 	bool jack_setup;
+	unsigned int mi2s_clk_count[3];	/* PRI, SEC, TER */
 };
+
+/*
+ * sweet (sweet): el reloj de bits del MI2S se enciende en el AFE del ADSP al
+ * abrir el stream y upstream no lo apagaba nunca. Con el reloj de LPASS en
+ * marcha el ADSP no vuelve a dormir tras el primer sonido por el altavoz
+ * (qcom_stats/adsp congelado; sin aosd/cxsd). Como sdm845.c y el
+ * msm_mi2s_snd_shutdown del 4.14: se cuenta por MI2S y se apaga (freq 0) al
+ * cerrar el último stream.
+ */
+static int vx_mi2s_idx(int dai_id, int *clk_id)
+{
+	switch (dai_id) {
+	case PRIMARY_MI2S_RX:
+		*clk_id = Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT;
+		return 0;
+	case SECONDARY_MI2S_RX:
+		*clk_id = Q6AFE_LPASS_CLK_ID_SEC_MI2S_IBIT;
+		return 1;
+	case TERTIARY_MI2S_RX:
+		*clk_id = Q6AFE_LPASS_CLK_ID_TER_MI2S_IBIT;
+		return 2;
+	}
+	return -1;
+}
 
 static int sm8250_snd_init(struct snd_soc_pcm_runtime *rtd)
 {
@@ -63,10 +108,28 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
-	rate->min = rate->max = 48000;
+	/* sweet: micro de la proximidad por ultrasonido, como en sm6150.c */
+	if (cpu_dai->id == TX_CODEC_DMA_TX_4) {
+		rate->min = rate->max = 96000;
+		channels->min = channels->max = 1;
+		return 0;
+	}
+
+	/* sweet: solo el MI2S de los AW88263S va a 96 kHz; el resto, como upstream */
+	if (cpu_dai->id != PRIMARY_MI2S_RX) {
+		rate->min = rate->max = 48000;
+		channels->min = channels->max = 2;
+		return 0;
+	}
+
+	rate->min = rate->max = vx_mi2s_rate;
 	channels->min = channels->max = 2;
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, vx_mi2s_bits == 32 ? SNDRV_PCM_FORMAT_S32_LE :
+				 vx_mi2s_bits == 24 ? SNDRV_PCM_FORMAT_S24_LE :
+				 SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
 }
@@ -78,13 +141,19 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
+	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	int clk_id, i = vx_mi2s_idx(cpu_dai->id, &clk_id);
+	int ret;
+
+	if (i >= 0)
+		data->mi2s_clk_count[i]++;
 
 	switch (cpu_dai->id) {
 	case PRIMARY_MI2S_RX:
 		codec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;
 		snd_soc_dai_set_sysclk(cpu_dai,
 			Q6AFE_LPASS_CLK_ID_PRI_MI2S_IBIT,
-			MI2S_BCLK_RATE, SNDRV_PCM_STREAM_PLAYBACK);
+			vx_mi2s_bclk(), SNDRV_PCM_STREAM_PLAYBACK);
 		snd_soc_dai_set_fmt(cpu_dai, fmt);
 		snd_soc_dai_set_fmt(codec_dai, codec_dai_fmt);
 		break;
@@ -108,7 +177,25 @@ static int sm8250_snd_startup(struct snd_pcm_substream *substream)
 		break;
 	}
 
-	return qcom_snd_sdw_startup(substream);
+	ret = qcom_snd_sdw_startup(substream);
+	if (ret && i >= 0 && --data->mi2s_clk_count[i] == 0)
+		snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0,
+				       SNDRV_PCM_STREAM_PLAYBACK);
+	return ret;
+}
+
+static void sm8250_snd_shutdown(struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct sm8250_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
+	int clk_id, i = vx_mi2s_idx(cpu_dai->id, &clk_id);
+
+	if (i >= 0 && data->mi2s_clk_count[i] && --data->mi2s_clk_count[i] == 0)
+		snd_soc_dai_set_sysclk(cpu_dai, clk_id, 0,
+				       SNDRV_PCM_STREAM_PLAYBACK);
+
+	qcom_snd_sdw_shutdown(substream);
 }
 
 static int sm8250_snd_prepare(struct snd_pcm_substream *substream)
@@ -129,9 +216,38 @@ static int sm8250_snd_hw_free(struct snd_pcm_substream *substream)
 	return qcom_snd_sdw_hw_free(substream, &data->stream_prepared[cpu_dai->id]);
 }
 
+/*
+ * sweet: el micro de la proximidad va por el decimador 4 y el ADSP tiene que
+ * saberlo (máscara 0x10); sin decírselo escucharía el 0, que es el de las
+ * llamadas. Como msm_snd_cdc_dma_hw_params del 4.14, solo para este puerto.
+ */
+static int sm8250_snd_hw_params(struct snd_pcm_substream *substream,
+				struct snd_pcm_hw_params *params)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai;
+	int i;
+
+	if (cpu_dai->id != TX_CODEC_DMA_TX_4)
+		return 0;
+
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		unsigned int tx = 0, tx_num = 0, rx = 0, rx_num = 0;
+
+		if (!snd_soc_dai_get_channel_map(codec_dai, &tx_num, &tx,
+						 &rx_num, &rx) && tx_num)
+			return snd_soc_dai_set_channel_map(cpu_dai, tx_num, &tx,
+							   0, NULL);
+	}
+
+	return 0;
+}
+
 static const struct snd_soc_ops sm8250_be_ops = {
 	.startup = sm8250_snd_startup,
-	.shutdown = qcom_snd_sdw_shutdown,
+	.hw_params = sm8250_snd_hw_params,
+	.shutdown = sm8250_snd_shutdown,
 	.hw_free = sm8250_snd_hw_free,
 	.prepare = sm8250_snd_prepare,
 };
@@ -147,6 +263,15 @@ static void sm8250_add_be_ops(struct snd_soc_card *card)
 			link->exit = sm8250_snd_exit;
 			link->be_hw_params_fixup = sm8250_be_hw_params_fixup;
 			link->ops = &sm8250_be_ops;
+		} else {
+			/*
+			 * sweet: como los 74 enlaces de sm6150.c (4.14). Sin esto
+			 * el camino del FE sigue vivo 5 s y al cerrar se corta el
+			 * bus SoundWire antes que el amplificador: un «pum» en los
+			 * cascos a los 3 s de pausar (medido: 11 ms antes; ahora,
+			 * 24 ms después).
+			 */
+			link->ignore_pmdown_time = 1;
 		}
 	}
 }

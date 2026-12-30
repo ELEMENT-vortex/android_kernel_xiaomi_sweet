@@ -16,6 +16,7 @@
 #include <linux/slab.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/slimbus.h>
+#include <linux/soc/qcom/vx_lpass.h>
 #include <linux/soundwire/sdw.h>
 #include <linux/soundwire/sdw_registers.h>
 #include <sound/pcm_params.h>
@@ -190,6 +191,7 @@ struct qcom_swrm_ctrl {
 	/* Port alloc/free lock */
 	struct mutex port_lock;
 	struct clk *hclk;
+	atomic_t hclk_users;
 	int irq;
 	unsigned int version;
 	int wake_irq;
@@ -317,9 +319,43 @@ static int qcom_swrm_ahb_reg_write(struct qcom_swrm_ctrl *ctrl,
 	return SDW_CMD_OK;
 }
 
+/*
+ * sweet: el reloj del bus trae consigo el voto que enciende LPASS. Si el ADSP
+ * lo niega (caído o reiniciándose), tocar un registro no da error: cuelga el
+ * núcleo para siempre y a los 20 s se reinicia el teléfono. Se cuenta quién
+ * tiene el reloj y sin él no se accede, como swrm->dev_up en el 4.14.
+ */
+static int swrm_hclk_on(struct qcom_swrm_ctrl *ctrl)
+{
+	int ret = clk_prepare_enable(ctrl->hclk);
+
+	if (!ret)
+		atomic_inc(&ctrl->hclk_users);
+	return ret;
+}
+
+static void swrm_hclk_off(struct qcom_swrm_ctrl *ctrl)
+{
+	atomic_dec(&ctrl->hclk_users);
+	clk_disable_unprepare(ctrl->hclk);
+}
+
+static bool swrm_sin_reloj(struct qcom_swrm_ctrl *ctrl, int reg, unsigned long quien)
+{
+	if (atomic_read(&ctrl->hclk_users) && vx_lpass_vivo())
+		return false;
+	dev_warn_ratelimited(ctrl->dev, "sin reloj, no se toca %#x (%pS)\n",
+			     reg, (void *)quien);
+	return true;
+}
+
 static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 				  u32 *val)
 {
+	if (swrm_sin_reloj(ctrl, reg, _RET_IP_)) {
+		*val = 0;
+		return SDW_CMD_FAIL;
+	}
 	*val = readl(ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -327,6 +363,8 @@ static int qcom_swrm_cpu_reg_read(struct qcom_swrm_ctrl *ctrl, int reg,
 static int qcom_swrm_cpu_reg_write(struct qcom_swrm_ctrl *ctrl, int reg,
 				   int val)
 {
+	if (swrm_sin_reloj(ctrl, reg, _RET_IP_))
+		return SDW_CMD_FAIL;
 	writel(val, ctrl->mmio + reg);
 	return SDW_CMD_OK;
 }
@@ -648,7 +686,13 @@ static irqreturn_t qcom_swrm_wake_irq_handler(int irq, void *dev_id)
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
 		pm_runtime_put_noidle(ctrl->dev);
-		return ret;
+		/*
+		 * sweet: avisa por nivel. Sin apagarla volvería a entrar sin parar;
+		 * se enciende sola la próxima vez que el bus se duerma.
+		 */
+		if (!irqd_irq_disabled(irq_get_irq_data(irq)))
+			disable_irq_nosync(irq);
+		return IRQ_HANDLED;
 	}
 
 	if (ctrl->wake_irq > 0) {
@@ -669,7 +713,9 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 	u32 i;
 	int devnum;
 	int ret = IRQ_HANDLED;
-	clk_prepare_enable(ctrl->hclk);
+
+	if (swrm_hclk_on(ctrl))
+		return IRQ_NONE;
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 		       &intr_sts);
@@ -802,7 +848,7 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 		intr_sts_masked = intr_sts & ctrl->intr_mask;
 	} while (intr_sts_masked);
 
-	clk_disable_unprepare(ctrl->hclk);
+	swrm_hclk_off(ctrl);
 	return ret;
 }
 
@@ -1540,9 +1586,13 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 		goto err_init;
 	}
 
-	clk_prepare_enable(ctrl->hclk);
-
 	ctrl->dev = dev;
+	ret = swrm_hclk_on(ctrl);
+	if (ret) {
+		dev_err_probe(dev, ret, "unable to enable iface clock\n");
+		goto err_init;
+	}
+
 	dev_set_drvdata(&pdev->dev, ctrl);
 	mutex_init(&ctrl->port_lock);
 	init_completion(&ctrl->broadcast);
@@ -1640,7 +1690,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 err_master_add:
 	sdw_bus_master_delete(&ctrl->bus);
 err_clk:
-	clk_disable_unprepare(ctrl->hclk);
+	swrm_hclk_off(ctrl);
 err_init:
 	return ret;
 }
@@ -1648,9 +1698,25 @@ err_init:
 static void qcom_swrm_remove(struct platform_device *pdev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(&pdev->dev);
+	bool suspended;
 
+	/*
+	 * sweet: sin esto el runtime PM queda activo tras desenlazar y, al
+	 * volver a sondear (cada caída del ADSP), el primer hijo SoundWire
+	 * despierta al padre dentro de sdw_bus_master_add() con el bus a medio
+	 * montar: NULL en sdw_bus_exit_clk_stop() y pánico.
+	 */
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	/* si runtime suspend ya apagó sus relojes, no se apagan otra vez */
+	suspended = pm_runtime_status_suspended(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+
+	/* que ningún aviso llegue con el bus ya borrado (devm la suelta después) */
+	disable_irq(ctrl->irq);
 	sdw_bus_master_delete(&ctrl->bus);
-	clk_disable_unprepare(ctrl->hclk);
+	if (!suspended)
+		swrm_hclk_off(ctrl);
 }
 
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
@@ -1663,7 +1729,14 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 			disable_irq_nosync(ctrl->wake_irq);
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = swrm_hclk_on(ctrl);
+	if (ret) {
+		dev_err_ratelimited(dev, "sin reloj al despertar: %d\n", ret);
+		if (ctrl->wake_irq > 0 &&
+		    irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
+			enable_irq(ctrl->wake_irq);
+		return ret;
+	}
 	enable_irq(ctrl->irq);
 
 	if (ctrl->clock_stop_not_supported) {
@@ -1719,6 +1792,20 @@ static int __maybe_unused swrm_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static void swrm_mask_clash(struct qcom_swrm_ctrl *ctrl, bool mask)
+{
+	if (mask)
+		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+	else
+		ctrl->intr_mask |= SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
+	if (ctrl->version < SWRM_VERSION_2_0_0)
+		ctrl->reg_write(ctrl,
+				ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
+				ctrl->intr_mask);
+	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
+			ctrl->intr_mask);
+}
+
 static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
@@ -1727,29 +1814,23 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	swrm_wait_for_wr_fifo_done(ctrl);
 	if (!ctrl->clock_stop_not_supported) {
 		/* Mask bus clash interrupt */
-		ctrl->intr_mask &= ~SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET;
-		if (ctrl->version < SWRM_VERSION_2_0_0)
-			ctrl->reg_write(ctrl,
-					ctrl->reg_layout[SWRM_REG_INTERRUPT_MASK_ADDR],
-					ctrl->intr_mask);
-		ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CPU_EN],
-				ctrl->intr_mask);
+		swrm_mask_clash(ctrl, true);
 		/* Prepare slaves for clock stop */
 		ret = sdw_bus_prep_clk_stop(&ctrl->bus);
 		if (ret < 0 && ret != -ENODATA) {
-			dev_err(dev, "prepare clock stop failed %d", ret);
-			return ret;
+			dev_err_ratelimited(dev, "prepare clock stop failed %d\n", ret);
+			goto otra_vez;
 		}
 
 		ret = sdw_bus_clk_stop(&ctrl->bus);
 		if (ret < 0 && ret != -ENODATA) {
-			dev_err(dev, "bus clock stop failed %d", ret);
-			return ret;
+			dev_err_ratelimited(dev, "bus clock stop failed %d\n", ret);
+			goto otra_vez;
 		}
 	}
 
 	disable_irq(ctrl->irq);
-	clk_disable_unprepare(ctrl->hclk);
+	swrm_hclk_off(ctrl);
 
 	usleep_range(300, 305);
 
@@ -1759,6 +1840,18 @@ static int __maybe_unused swrm_runtime_suspend(struct device *dev)
 	}
 
 	return 0;
+
+otra_vez:
+	/*
+	 * sweet: con otro error, runtime PM da el bus por averiado y ya no lo deja
+	 * usar (-EINVAL): sin cascos ni micrófono hasta reiniciar. El reloj sigue en
+	 * marcha, así que basta con -EBUSY y volver a intentarlo a los 3 s.
+	 */
+	ctrl->reg_write(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_CLEAR],
+			SWRM_INTERRUPT_STATUS_MASTER_CLASH_DET);
+	swrm_mask_clash(ctrl, false);
+	pm_runtime_mark_last_busy(dev);
+	return -EBUSY;
 }
 
 static const struct dev_pm_ops swrm_dev_pm_ops = {

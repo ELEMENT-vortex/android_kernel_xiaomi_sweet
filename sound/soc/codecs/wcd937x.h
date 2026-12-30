@@ -513,6 +513,8 @@ struct wcd937x_sdw_priv {
 	struct sdw_slave *sdev;
 	struct sdw_stream_config sconfig;
 	struct sdw_stream_runtime *sruntime;
+	/* sweet: segundo flujo, solo con ADC2 (proximidad por ultrasonido) */
+	struct sdw_stream_runtime *us_sruntime;
 	struct sdw_port_config port_config[WCD937X_MAX_SWR_PORTS];
 	struct wcd_sdw_ch_info *ch_info;
 	bool port_enable[WCD937X_MAX_SWR_CH_IDS];

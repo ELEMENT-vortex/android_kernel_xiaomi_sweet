@@ -77,6 +77,9 @@ struct wcd_mbhc {
 	enum wcd_mbhc_hph_type hph_type;
 	/* Holds mbhc detection method - ADC/Legacy */
 	int mbhc_detection_logic;
+	/* sweet: sobrecorriente en HPHL/HPHR: avisos seguidos y si se dejó cortada */
+	int ocp_cnt[2];
+	bool ocp_off[2];
 };
 
 static inline int wcd_mbhc_write_field(const struct wcd_mbhc *mbhc,
@@ -162,6 +165,21 @@ static void wcd_mbhc_curr_micbias_control(const struct wcd_mbhc *mbhc,
 	}
 }
 
+/* sweet: salida apagada, la protección empieza de cero (como el 4.14) */
+static void wcd_mbhc_ocp_rearm(struct wcd_mbhc *mbhc, bool hphr)
+{
+	mbhc->ocp_cnt[hphr] = 0;
+
+	if (!mbhc->ocp_off[hphr])
+		return;
+
+	mbhc->ocp_off[hphr] = false;
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 0);
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 1);
+	enable_irq(hphr ? mbhc->intr_ids->hph_right_ocp :
+			  mbhc->intr_ids->hph_left_ocp);
+}
+
 int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 {
 
@@ -221,6 +239,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 
 		break;
 	case WCD_EVENT_POST_HPHL_PA_OFF:
+		wcd_mbhc_ocp_rearm(mbhc, false);
 		clear_bit(WCD_MBHC_EVENT_PA_HPHL, &mbhc->event_state);
 
 		/* check if micbias is enabled */
@@ -232,6 +251,7 @@ int wcd_mbhc_event_notify(struct wcd_mbhc *mbhc, unsigned long event)
 			wcd_mbhc_curr_micbias_control(mbhc, WCD_MBHC_EN_CS);
 		break;
 	case WCD_EVENT_POST_HPHR_PA_OFF:
+		wcd_mbhc_ocp_rearm(mbhc, true);
 		clear_bit(WCD_MBHC_EVENT_PA_HPHR, &mbhc->event_state);
 		/* check if micbias is enabled */
 		if (micbias2)
@@ -731,12 +751,28 @@ exit:
 	return IRQ_HANDLED;
 }
 
+/*
+ * sweet: con un corto que no se va (clavija a medio meter, cable roto), rearmar
+ * sin límite es una interrupción tras otra. A los 20 avisos, como OCP_ATTEMPT del
+ * 4.14, se deja la salida cortada hasta que se apague.
+ */
+#define WCD_MBHC_OCP_ATTEMPTS	20
+
 static irqreturn_t wcd_mbhc_hph_ocp_irq(struct wcd_mbhc *mbhc, bool hphr)
 {
+	int cnt = ++mbhc->ocp_cnt[hphr];
 
 	/* TODO Find a better way to report this to Userspace */
-	dev_err(mbhc->dev, "MBHC Over Current on %s detected\n",
-		hphr ? "HPHR" : "HPHL");
+	if (cnt == 1 || cnt > WCD_MBHC_OCP_ATTEMPTS)
+		dev_err(mbhc->dev, "MBHC Over Current on %s detected (%d)\n",
+			hphr ? "HPHR" : "HPHL", cnt);
+
+	if (cnt > WCD_MBHC_OCP_ATTEMPTS) {
+		disable_irq_nosync(hphr ? mbhc->intr_ids->hph_right_ocp :
+					  mbhc->intr_ids->hph_left_ocp);
+		mbhc->ocp_off[hphr] = true;
+		return IRQ_HANDLED;
+	}
 
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 0);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_OCP_FSM_EN, 1);

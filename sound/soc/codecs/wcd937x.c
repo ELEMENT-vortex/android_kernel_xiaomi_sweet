@@ -58,6 +58,27 @@
 #define WCD937X_FORMATS (SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |\
 			 SNDRV_PCM_FMTBIT_S24_3LE | SNDRV_PCM_FMTBIT_S32_LE)
 
+/*
+ * sweet (sweet): dos diferencias con el 4.14 en la salida de cascos, con
+ * interruptor para comparar en el teléfono. Valen desde la siguiente vez que se
+ * abre el sonido.
+ */
+static bool vx_clsh_port = true;
+module_param(vx_clsh_port, bool, 0644);
+MODULE_PARM_DESC(vx_clsh_port, "conectar el puerto CLSH con los modos clase H");
+static bool vx_pdm_wd;
+module_param(vx_pdm_wd, bool, 0644);
+MODULE_PARM_DESC(vx_pdm_wd, "vigilante de PDM de los cascos (el 4.14 del sweet no lo usa)");
+/*
+ * sweet (sweet): con los valores del 4.14, la protección por sobrecorriente salta
+ * en cada canción con unos cascos de 35 ohmios: 20 avisos en 0,5-5,6 s y el canal
+ * queda mudo hasta cerrar el sonido. No se sabe todavía por qué salta. Apagada por
+ * defecto.
+ */
+static bool vx_ocp;
+module_param(vx_ocp, bool, 0644);
+MODULE_PARM_DESC(vx_ocp, "cortar los cascos si el chip avisa de sobrecorriente");
+
 enum {
 	ALLOW_BUCK_DISABLE,
 	HPH_COMP_DELAY,
@@ -68,6 +89,7 @@ enum {
 enum {
 	AIF1_PB = 0,
 	AIF1_CAP,
+	AIF_US_CAP,
 	NUM_CODEC_DAIS,
 };
 
@@ -76,6 +98,7 @@ struct wcd937x_priv {
 	struct wcd937x_sdw_priv *sdw_priv[NUM_CODEC_DAIS];
 	struct device *txdev;
 	struct device *rxdev;
+	struct device *rx_ctrl;		/* sweet: controlador del bus RX */
 	struct device_node *rxnode;
 	struct device_node *txnode;
 	struct regmap *regmap;
@@ -106,6 +129,11 @@ struct wcd937x_priv {
 
 	atomic_t rx_clk_cnt;
 	atomic_t ana_clk_count;
+	/*
+	 * sweet: micros en uso. Los relojes de abajo son comunes: si se apagan
+	 * al cerrar uno, el otro se queda mudo. Los protege el cerrojo de DAPM.
+	 */
+	int adc_count, req_count;
 };
 
 static const char * const wcd937x_supplies[] = {
@@ -239,9 +267,9 @@ static const struct regmap_irq_chip wcd937x_regmap_irq_chip = {
 
 static void wcd937x_reset(struct wcd937x_priv *wcd937x)
 {
-	gpiod_set_value(wcd937x->reset_gpio, 1);
+	gpiod_set_value_cansleep(wcd937x->reset_gpio, 1);
 	usleep_range(20, 30);
-	gpiod_set_value(wcd937x->reset_gpio, 0);
+	gpiod_set_value_cansleep(wcd937x->reset_gpio, 0);
 	usleep_range(20, 30);
 }
 
@@ -274,6 +302,9 @@ static void wcd937x_io_init(struct regmap *regmap)
 	usleep_range(10000, 10010);
 
 	regmap_update_bits(regmap, WCD937X_ANA_BIAS, BIT(6), 0x00);
+	/* sweet: protección de los cascos por sobrecorriente, como el 4.14 */
+	regmap_update_bits(regmap, WCD937X_HPH_OCP_CTL, 0xff, 0x3a);
+	regmap_update_bits(regmap, WCD937X_RX_OCP_CTL, 0x0f, 0x02);
 	regmap_update_bits(regmap, WCD937X_HPH_SURGE_HPHLR_SURGE_EN, 0xff, 0xd9);
 	regmap_update_bits(regmap, WCD937X_MICB1_TEST_CTL_1, 0xff, 0xfa);
 	regmap_update_bits(regmap, WCD937X_MICB2_TEST_CTL_1, 0xff, 0xfa);
@@ -282,6 +313,8 @@ static void wcd937x_io_init(struct regmap *regmap)
 	regmap_update_bits(regmap, WCD937X_MICB1_TEST_CTL_2, 0x38, 0x00);
 	regmap_update_bits(regmap, WCD937X_MICB2_TEST_CTL_2, 0x38, 0x00);
 	regmap_update_bits(regmap, WCD937X_MICB3_TEST_CTL_2, 0x38, 0x00);
+	/* sweet: micro de los cascos, como el 4.14 en las placas con AW882xx */
+	regmap_update_bits(regmap, WCD937X_MICB2_TEST_CTL_3, 0xff, 0x24);
 
 	/* Set Bandgap Fine Adjustment to +5mV for Tanggu SMIC part */
 	regmap_read(regmap, WCD937X_DIGITAL_EFUSE_REG_16, &val);
@@ -299,7 +332,12 @@ static int wcd937x_rx_clk_enable(struct snd_soc_component *component)
 {
 	struct wcd937x_priv *wcd937x = snd_soc_component_get_drvdata(component);
 
-	if (atomic_read(&wcd937x->rx_clk_cnt))
+	/*
+	 * sweet: contar todos los usos, como el 4.14. Sin contar el segundo canal,
+	 * al cerrar los cascos el primero apagaba la polarización y los relojes de
+	 * los dos y el segundo avisaba «clk already disabled».
+	 */
+	if (atomic_inc_return(&wcd937x->rx_clk_cnt) != 1)
 		return 0;
 
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_DIG_CLK_CTL, BIT(3), BIT(3));
@@ -309,8 +347,6 @@ static int wcd937x_rx_clk_enable(struct snd_soc_component *component)
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_RX1_CTL, BIT(6), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_RX2_CTL, BIT(6), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_ANA_CLK_CTL, BIT(1), BIT(1));
-
-	atomic_inc(&wcd937x->rx_clk_cnt);
 
 	return 0;
 }
@@ -324,7 +360,8 @@ static int wcd937x_rx_clk_disable(struct snd_soc_component *component)
 		return 0;
 	}
 
-	atomic_dec(&wcd937x->rx_clk_cnt);
+	if (atomic_dec_return(&wcd937x->rx_clk_cnt))
+		return 0;
 
 	snd_soc_component_update_bits(component, WCD937X_ANA_RX_SUPPLIES, BIT(0), 0x00);
 	snd_soc_component_update_bits(component, WCD937X_DIGITAL_CDC_ANA_CLK_CTL, BIT(1), 0x00);
@@ -588,7 +625,7 @@ static int wcd937x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 		set_bit(HPH_PA_DELAY, &wcd937x->status_mask);
 		snd_soc_component_update_bits(component,
 					      WCD937X_DIGITAL_PDM_WD_CTL1,
-					      0x07, 0x03);
+					      0x07, vx_pdm_wd ? 0x03 : 0x00);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		if (test_bit(HPH_PA_DELAY, &wcd937x->status_mask)) {
@@ -606,10 +643,14 @@ static int wcd937x_codec_enable_hphr_pa(struct snd_soc_dapm_widget *w,
 			snd_soc_component_update_bits(component,
 						      WCD937X_ANA_RX_SUPPLIES,
 						      BIT(1), BIT(1));
+		snd_soc_component_update_bits(component, WCD937X_HPH_R_TEST,
+					      BIT(0), vx_ocp ? BIT(0) : 0x00);
 		enable_irq(wcd937x->hphr_pdm_wd_int);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		disable_irq_nosync(wcd937x->hphr_pdm_wd_int);
+		snd_soc_component_update_bits(component, WCD937X_HPH_R_TEST,
+					      BIT(0), 0x00);
 		set_bit(HPH_PA_DELAY, &wcd937x->status_mask);
 		wcd_mbhc_event_notify(wcd937x->wcd_mbhc, WCD_EVENT_PRE_HPHR_PA_OFF);
 		break;
@@ -656,7 +697,8 @@ static int wcd937x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 		usleep_range(100, 110);
 		set_bit(HPH_PA_DELAY, &wcd937x->status_mask);
 		snd_soc_component_update_bits(component,
-					      WCD937X_DIGITAL_PDM_WD_CTL0, 0x07, 0x03);
+					      WCD937X_DIGITAL_PDM_WD_CTL0, 0x07,
+					      vx_pdm_wd ? 0x03 : 0x00);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		if (test_bit(HPH_PA_DELAY, &wcd937x->status_mask)) {
@@ -674,10 +716,14 @@ static int wcd937x_codec_enable_hphl_pa(struct snd_soc_dapm_widget *w,
 			snd_soc_component_update_bits(component,
 						      WCD937X_ANA_RX_SUPPLIES,
 						      BIT(1), BIT(1));
+		snd_soc_component_update_bits(component, WCD937X_HPH_L_TEST,
+					      BIT(0), vx_ocp ? BIT(0) : 0x00);
 		enable_irq(wcd937x->hphl_pdm_wd_int);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
 		disable_irq_nosync(wcd937x->hphl_pdm_wd_int);
+		snd_soc_component_update_bits(component, WCD937X_HPH_L_TEST,
+					      BIT(0), 0x00);
 		set_bit(HPH_PA_DELAY, &wcd937x->status_mask);
 		wcd_mbhc_event_notify(wcd937x->wcd_mbhc, WCD_EVENT_PRE_HPHL_PA_OFF);
 		break;
@@ -896,6 +942,7 @@ static int wcd937x_codec_enable_adc(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		atomic_inc(&wcd937x->ana_clk_count);
+		wcd937x->adc_count++;
 		snd_soc_component_update_bits(component,
 					      WCD937X_DIGITAL_CDC_DIG_CLK_CTL, BIT(7), BIT(7));
 		snd_soc_component_update_bits(component,
@@ -907,6 +954,9 @@ static int wcd937x_codec_enable_adc(struct snd_soc_dapm_widget *w,
 		if (w->shift == 1 && test_bit(AMIC2_BCS_ENABLE, &wcd937x->status_mask))
 			clear_bit(AMIC2_BCS_ENABLE, &wcd937x->status_mask);
 
+		if (--wcd937x->adc_count > 0)
+			break;
+		wcd937x->adc_count = 0;
 		snd_soc_component_update_bits(component,
 					      WCD937X_DIGITAL_CDC_ANA_CLK_CTL, BIT(3), 0x00);
 		break;
@@ -923,6 +973,7 @@ static int wcd937x_enable_req(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		wcd937x->req_count++;
 		snd_soc_component_update_bits(component,
 					      WCD937X_DIGITAL_CDC_REQ_CTL, BIT(1), BIT(1));
 		snd_soc_component_update_bits(component,
@@ -943,6 +994,11 @@ static int wcd937x_enable_req(struct snd_soc_dapm_widget *w,
 					      WCD937X_ANA_TX_CH3, BIT(7), BIT(7));
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		if (--wcd937x->req_count > 0) {
+			atomic_dec(&wcd937x->ana_clk_count);
+			break;
+		}
+		wcd937x->req_count = 0;
 		snd_soc_component_update_bits(component,
 					      WCD937X_ANA_TX_CH1, BIT(7), 0x00);
 		snd_soc_component_update_bits(component,
@@ -1240,6 +1296,7 @@ static int wcd937x_rx_hph_mode_put(struct snd_kcontrol *kcontrol,
 	case CLS_H_ULP:
 	case CLS_AB_LP:
 	case CLS_AB_HIFI:
+	case CLS_AB_LOHIFI:
 		wcd937x->hph_mode = mode_val;
 		return 1;
 	}
@@ -1348,9 +1405,14 @@ static int wcd937x_set_swr_port(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+/*
+ * sweet: en el orden de enum wcd_clsh_mode, como el 4.14 y wcd938x.c. Con un
+ * nombre de más («CLS_H_NORMAL» y «CLS_H_INVALID» son el mismo) todos iban
+ * corridos uno: la ROM pide «CLS_H_LOHIFI» y se ponía el modo ULP.
+ */
 static const char * const rx_hph_mode_mux_text[] = {
-	"CLS_H_NORMAL", "CLS_H_INVALID", "CLS_H_HIFI", "CLS_H_LP", "CLS_AB",
-	"CLS_H_LOHIFI", "CLS_H_ULP", "CLS_AB_LP", "CLS_AB_HIFI",
+	"CLS_H_INVALID", "CLS_H_HIFI", "CLS_H_LP", "CLS_AB", "CLS_H_LOHIFI",
+	"CLS_H_ULP", "CLS_AB_HIFI", "CLS_AB_LP", "CLS_AB_LOHIFI",
 };
 
 static const struct soc_enum rx_hph_mode_mux_enum =
@@ -2041,8 +2103,13 @@ static const struct snd_kcontrol_new wcd937x_snd_controls[] = {
 	SOC_SINGLE_EXT("HPHR_COMP Switch", WCD937X_COMP_R, 1, 1, 0,
 		       wcd937x_get_compander, wcd937x_set_compander),
 
-	SOC_SINGLE_TLV("HPHL Volume", WCD937X_HPH_L_EN, 0, 20, 1, line_gain),
-	SOC_SINGLE_TLV("HPHR Volume", WCD937X_HPH_R_EN, 0, 20, 1, line_gain),
+	/*
+	 * sweet: tope de 24, como el 4.14. El control va invertido: con tope de 20,
+	 * el «20» que ponen las ROM dejaba el amplificador 4 pasos (6 dB) más alto y
+	 * la música se saturaba al subir el volumen.
+	 */
+	SOC_SINGLE_TLV("HPHL Volume", WCD937X_HPH_L_EN, 0, 24, 1, line_gain),
+	SOC_SINGLE_TLV("HPHR Volume", WCD937X_HPH_R_EN, 0, 24, 1, line_gain),
 	SOC_SINGLE_TLV("ADC1 Volume", WCD937X_ANA_TX_CH1, 0, 20, 0, analog_gain),
 	SOC_SINGLE_TLV("ADC2 Volume", WCD937X_ANA_TX_CH2, 0, 20, 0, analog_gain),
 	SOC_SINGLE_TLV("ADC3 Volume", WCD937X_ANA_TX_CH3, 0, 20, 0, analog_gain),
@@ -2523,22 +2590,25 @@ static int wcd937x_soc_codec_probe(struct snd_soc_component *component)
 	wcd937x->aux_pdm_wd_int = regmap_irq_get_virq(wcd937x->irq_chip,
 						      WCD937X_IRQ_AUX_PDM_WD_INT);
 
-	/* Request for watchdog interrupt */
+	/*
+	 * Request for watchdog interrupt. sweet: sin devm; remove() ya hace
+	 * free_irq() y el componente se re-sonda tras cada caída del ADSP.
+	 */
 	ret = request_threaded_irq(wcd937x->hphr_pdm_wd_int, NULL, wcd937x_wd_handle_irq,
 				   IRQF_ONESHOT | IRQF_TRIGGER_RISING,
-				   "HPHR PDM WDOG INT", wcd937x);
+					"HPHR PDM WDOG INT", wcd937x);
 	if (ret)
 		goto err_free_clsh;
 
 	ret = request_threaded_irq(wcd937x->hphl_pdm_wd_int, NULL, wcd937x_wd_handle_irq,
 				   IRQF_ONESHOT | IRQF_TRIGGER_RISING,
-				   "HPHL PDM WDOG INT", wcd937x);
+					"HPHL PDM WDOG INT", wcd937x);
 	if (ret)
 		goto err_free_hphr_irq;
 
 	ret = request_threaded_irq(wcd937x->aux_pdm_wd_int, NULL, wcd937x_wd_handle_irq,
 				   IRQF_ONESHOT | IRQF_TRIGGER_RISING,
-				   "AUX PDM WDOG INT", wcd937x);
+					"AUX PDM WDOG INT", wcd937x);
 	if (ret)
 		goto err_free_hphl_irq;
 
@@ -2635,12 +2705,79 @@ static bool wcd937x_swap_gnd_mic(struct snd_soc_component *component)
 	return true;
 }
 
+/*
+ * sweet: la proximidad por ultrasonido usa el micro de arriba (ADC2) a la vez
+ * que una llamada usa el de abajo (ADC1). Cada DAI lleva su propio flujo
+ * SoundWire; los puertos de ADC1 y ADC2 son distintos y no se estorban.
+ */
+static struct sdw_stream_runtime **wcd937x_stream(struct wcd937x_sdw_priv *wcd,
+						  struct snd_soc_dai *dai)
+{
+	return dai->id == AIF_US_CAP ? &wcd->us_sruntime : &wcd->sruntime;
+}
+
+static int wcd937x_us_hw_params(struct wcd937x_sdw_priv *wcd,
+				struct snd_pcm_hw_params *params)
+{
+	const struct wcd_sdw_ch_info *ch = &wcd->ch_info[WCD937X_ADC2];
+	struct sdw_port_config port = {
+		.num = ch->port_num,
+		.ch_mask = ch->ch_mask,
+	};
+	struct sdw_stream_config config = {
+		.frame_rate = params_rate(params),
+		.ch_count = 1,
+		.bps = 1,
+		.direction = SDW_DATA_DIR_TX,
+		.type = SDW_STREAM_PCM,
+	};
+
+	/* El micro de los auriculares con cable también va por ADC2 */
+	if (wcd->port_config[ch->port_num - 1].ch_mask)
+		return -EBUSY;
+
+	return sdw_stream_add_slave(wcd->sdev, &config, &port, 1,
+				    wcd->us_sruntime);
+}
+
+/*
+ * sweet (sweet): en clase H la alimentación de los cascos sube y baja con la
+ * música, y esa orden le llega al chip por un puerto SoundWire propio (CLSH).
+ * El 4.14 lo conecta en wcd937x_enable_clsh(); aquí no lo conectaba nadie.
+ */
+static void wcd937x_connect_clsh(struct wcd937x_priv *wcd937x,
+				 struct wcd937x_sdw_priv *wcd)
+{
+	bool enable = false;
+
+	switch (wcd937x->hph_mode) {
+	case CLS_H_HIFI:
+	case CLS_H_LP:
+	case CLS_H_LOHIFI:
+	case CLS_H_ULP:
+		enable = vx_clsh_port &&
+			 (wcd->port_config[WCD937X_HPH_PORT - 1].ch_mask ||
+			  wcd->port_config[WCD937X_LO_PORT - 1].ch_mask);
+		break;
+	default:
+		break;
+	}
+
+	wcd937x_connect_port(wcd, WCD937X_CLSH_PORT, WCD937X_CLSH, enable);
+}
+
 static int wcd937x_codec_hw_params(struct snd_pcm_substream *substream,
 				   struct snd_pcm_hw_params *params,
 				   struct snd_soc_dai *dai)
 {
 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dai->dev);
 	struct wcd937x_sdw_priv *wcd = wcd937x->sdw_priv[dai->id];
+
+	if (dai->id == AIF_US_CAP)
+		return wcd937x_us_hw_params(wcd, params);
+
+	if (dai->id == AIF1_PB)
+		wcd937x_connect_clsh(wcd937x, wcd);
 
 	return wcd937x_sdw_hw_params(wcd, substream, params, dai);
 }
@@ -2651,7 +2788,7 @@ static int wcd937x_codec_free(struct snd_pcm_substream *substream,
 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dai->dev);
 	struct wcd937x_sdw_priv *wcd = wcd937x->sdw_priv[dai->id];
 
-	return sdw_stream_remove_slave(wcd->sdev, wcd->sruntime);
+	return sdw_stream_remove_slave(wcd->sdev, *wcd937x_stream(wcd, dai));
 }
 
 static int wcd937x_codec_set_sdw_stream(struct snd_soc_dai *dai,
@@ -2660,7 +2797,7 @@ static int wcd937x_codec_set_sdw_stream(struct snd_soc_dai *dai,
 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dai->dev);
 	struct wcd937x_sdw_priv *wcd = wcd937x->sdw_priv[dai->id];
 
-	wcd->sruntime = stream;
+	*wcd937x_stream(wcd, dai) = stream;
 
 	return 0;
 }
@@ -2739,6 +2876,19 @@ static struct snd_soc_dai_driver wcd937x_dais[] = {
 		},
 		.ops = &wcd937x_sdw_dai_ops,
 	},
+	[2] = {
+		.name = "wcd937x-sdw-us",
+		.capture = {
+			.stream_name = "WCD US Capture",
+			.rates = WCD937X_RATES,
+			.formats = WCD937X_FORMATS,
+			.rate_min = 8000,
+			.rate_max = 192000,
+			.channels_min = 1,
+			.channels_max = 1,
+		},
+		.ops = &wcd937x_sdw_dai_ops,
+	},
 };
 
 static int wcd937x_bind(struct device *dev)
@@ -2774,12 +2924,34 @@ static int wcd937x_bind(struct device *dev)
 
 	wcd937x->sdw_priv[AIF1_CAP] = dev_get_drvdata(wcd937x->txdev);
 	wcd937x->sdw_priv[AIF1_CAP]->wcd937x = wcd937x;
+	wcd937x->sdw_priv[AIF_US_CAP] = wcd937x->sdw_priv[AIF1_CAP];
 	wcd937x->tx_sdw_dev = dev_to_sdw_dev(wcd937x->txdev);
 	if (!wcd937x->tx_sdw_dev) {
 		dev_err(dev, "could not get txslave with matching of dev\n");
 		ret = -EINVAL;
 		goto err_put_txdev;
 	}
+
+	/*
+	 * sweet: el bus RX tampoco puede arrancar su reloj con el TX dormido, y
+	 * el enlace RX->TX de abajo llega tarde: al reanudar el esclavo, el
+	 * núcleo despierta antes a sus padres (el controlador RX) que a sus
+	 * proveedores. El códec contestaba con un choque («SWR bus clsh»), se
+	 * perdían órdenes y a veces prepare() daba -5: el sonido volvía de una
+	 * pausa con chasquidos o mudo. Medido: 25 choques de 25 con el TX
+	 * dormido, 0 de 25 despertándolo antes.
+	 *
+	 * Tiene que ir antes que los demás enlaces: cada uno pasa a su
+	 * consumidor, con sus hijos, al final de la lista de suspensión, pero
+	 * esto corre dentro del device_add() del esclavo RX, que aún no consta
+	 * como hijo del bus. Puesto el último, el bus quedaba detrás del
+	 * esclavo, se dormía antes que él y el núcleo le sumaba un
+	 * pm_runtime_disable() en cada sueño que nadie deshacía.
+	 */
+	wcd937x->rx_ctrl = get_device(wcd937x->rxdev->parent->parent);
+	if (!device_link_add(wcd937x->rx_ctrl, wcd937x->txdev,
+			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME))
+		dev_warn(dev, "Could not devlink RX bus and TX\n");
 
 	/*
 	 * As TX is the main CSR reg interface, which should not be suspended first.
@@ -2789,34 +2961,34 @@ static int wcd937x_bind(struct device *dev)
 			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME)) {
 		dev_err(dev, "Could not devlink TX and RX\n");
 		ret = -EINVAL;
-		goto err_put_txdev;
+		goto err_remove_link1;
 	}
 
 	if (!device_link_add(dev, wcd937x->txdev,
 			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME)) {
 		dev_err(dev, "Could not devlink WCD and TX\n");
 		ret = -EINVAL;
-		goto err_remove_link1;
+		goto err_remove_link2;
 	}
 
 	if (!device_link_add(dev, wcd937x->rxdev,
 			     DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME)) {
 		dev_err(dev, "Could not devlink WCD and RX\n");
 		ret = -EINVAL;
-		goto err_remove_link2;
+		goto err_remove_link3;
 	}
 
 	wcd937x->regmap = wcd937x->sdw_priv[AIF1_CAP]->regmap;
 	if (!wcd937x->regmap) {
 		dev_err(dev, "could not get TX device regmap\n");
 		ret = -EINVAL;
-		goto err_remove_link3;
+		goto err_remove_link4;
 	}
 
 	ret = wcd937x_irq_init(wcd937x, dev);
 	if (ret) {
 		dev_err(dev, "IRQ init failed: %d\n", ret);
-		goto err_remove_link3;
+		goto err_remove_link4;
 	}
 
 	wcd937x->sdw_priv[AIF1_PB]->slave_irq = wcd937x->virq;
@@ -2828,17 +3000,20 @@ static int wcd937x_bind(struct device *dev)
 					 wcd937x_dais, ARRAY_SIZE(wcd937x_dais));
 	if (ret) {
 		dev_err(dev, "Codec registration failed\n");
-		goto err_remove_link3;
+		goto err_remove_link4;
 	}
 
 	return ret;
 
-err_remove_link3:
+err_remove_link4:
 	device_link_remove(dev, wcd937x->rxdev);
-err_remove_link2:
+err_remove_link3:
 	device_link_remove(dev, wcd937x->txdev);
-err_remove_link1:
+err_remove_link2:
 	device_link_remove(wcd937x->rxdev, wcd937x->txdev);
+err_remove_link1:
+	device_link_remove(wcd937x->rx_ctrl, wcd937x->txdev);
+	put_device(wcd937x->rx_ctrl);
 err_put_txdev:
 	put_device(wcd937x->txdev);
 err_put_rxdev:
@@ -2853,6 +3028,8 @@ static void wcd937x_unbind(struct device *dev)
 	struct wcd937x_priv *wcd937x = dev_get_drvdata(dev);
 
 	snd_soc_unregister_component(dev);
+	device_link_remove(wcd937x->rx_ctrl, wcd937x->txdev);
+	put_device(wcd937x->rx_ctrl);
 	device_link_remove(dev, wcd937x->txdev);
 	device_link_remove(dev, wcd937x->rxdev);
 	device_link_remove(wcd937x->rxdev, wcd937x->txdev);

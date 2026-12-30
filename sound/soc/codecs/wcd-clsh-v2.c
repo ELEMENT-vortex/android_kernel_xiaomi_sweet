@@ -833,6 +833,47 @@ static bool wcd_clsh_is_state_valid(int state)
 }
 
 /*
+ * sweet (sweet): con los cascos estéreo hay dos salidas (HPHL y HPHR) para una
+ * sola fuente clase H. Como wcd_cls_h_fsm() del 4.14, las salidas van en una
+ * máscara de bits: la primera programa la fuente y la última la apaga.
+ *
+ * Al guardar solo la última salida, la segunda volvía a forzar la corriente de
+ * reposo (VNEGDAC_CTRL_2 0xA0, CLASSH_MODE_3 bit 1 y CLASSH_MODE_2 0x1C) y, con
+ * buck y flyback ya encendidos, nadie la devolvía a automático: el sonido se
+ * saturaba al subir el volumen. Además el estado no volvía nunca a IDLE.
+ */
+static int wcd_clsh_v3_ctrl_set_state(struct wcd_clsh_ctrl *ctrl,
+				      enum wcd_clsh_event clsh_event,
+				      int req_state,
+				      enum wcd_clsh_mode mode)
+{
+	int old_state = ctrl->state;
+
+	switch (clsh_event) {
+	case WCD_CLSH_EVENT_PRE_DAC:
+		if (old_state & req_state)
+			return 0;
+		if (old_state == WCD_CLSH_STATE_IDLE)
+			_wcd_clsh_ctrl_set_state(ctrl, req_state,
+						 CLSH_REQ_ENABLE, mode);
+		ctrl->state = old_state | req_state;
+		break;
+	case WCD_CLSH_EVENT_POST_PA:
+		if (!(old_state & req_state))
+			return 0;
+		if (old_state == req_state)
+			_wcd_clsh_ctrl_set_state(ctrl, req_state,
+						 CLSH_REQ_DISABLE, mode);
+		ctrl->state = old_state & ~req_state;
+		break;
+	}
+
+	ctrl->mode = mode;
+
+	return 0;
+}
+
+/*
  * Function: wcd_clsh_fsm
  * Params: ctrl, req_state, req_type, clsh_event
  * Description:
@@ -848,13 +889,17 @@ int wcd_clsh_ctrl_set_state(struct wcd_clsh_ctrl *ctrl,
 {
 	struct snd_soc_component *comp = ctrl->comp;
 
-	if (nstate == ctrl->state)
+	if (ctrl->codec_version < WCD937X && nstate == ctrl->state)
 		return 0;
 
 	if (!wcd_clsh_is_state_valid(nstate)) {
 		dev_err(comp->dev, "Class-H not a valid new state:\n");
 		return -EINVAL;
 	}
+
+	if (ctrl->codec_version >= WCD937X)
+		return wcd_clsh_v3_ctrl_set_state(ctrl, clsh_event, nstate,
+						  mode);
 
 	switch (clsh_event) {
 	case WCD_CLSH_EVENT_PRE_DAC:
