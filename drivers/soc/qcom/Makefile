@@ -40,3 +40,6 @@ qcom_ice-objs			+= ice.o
 obj-$(CONFIG_QCOM_INLINE_CRYPTO_ENGINE)	+= qcom_ice.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
+obj-$(CONFIG_VORTEX_QUP_TZ)	+= vx_qup_tz/
+obj-$(CONFIG_VORTEX_PANEL_EVENT)	+= vx_panel_event.o vx_rom.o vx_miui_perf.o
+obj-$(CONFIG_VORTEX_SLEEPSTATE)	+= vx_sleepstate/

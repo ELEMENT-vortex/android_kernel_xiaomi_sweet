@@ -378,6 +378,37 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 }
 
+/*
+ * sweet: apagar un procesador es cosa de TZ, que para eso toca sus registros.
+ * Si dormía, sus raíles y su reloj están cortados: el acceso no termina y el
+ * núcleo se queda dentro de TZ hasta que muerde el guardián. Se encienden antes,
+ * como pil_shutdown_trusted() en el 4.14 (en sweet, el ADSP: vdd_lpi_cx,
+ * vdd_lpi_mx y xo).
+ */
+static int qcom_pas_apagar(struct qcom_pas *pas, int pas_id)
+{
+	bool pds, xo;
+	int ret;
+
+	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
+	pds = !ret;
+	if (ret)
+		dev_err(pas->dev, "sin raíles para apagarlo: %d\n", ret);
+	ret = clk_prepare_enable(pas->xo);
+	xo = !ret;
+	if (ret)
+		dev_err(pas->dev, "sin reloj para apagarlo: %d\n", ret);
+
+	ret = qcom_scm_pas_shutdown(pas_id);
+
+	if (xo)
+		clk_disable_unprepare(pas->xo);
+	if (pds)
+		qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
+
+	return ret;
+}
+
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
@@ -388,7 +419,7 @@ static int qcom_pas_stop(struct rproc *rproc)
 	if (ret == -ETIMEDOUT)
 		dev_err(pas->dev, "timed out on wait\n");
 
-	ret = qcom_scm_pas_shutdown(pas->pas_id);
+	ret = qcom_pas_apagar(pas, pas->pas_id);
 	if (ret && pas->decrypt_shutdown)
 		ret = qcom_pas_shutdown_poll_decrypt(pas);
 
@@ -1501,6 +1532,9 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm6375-adsp-pas", .data = &sm6350_adsp_resource},
 	{ .compatible = "qcom,sm6375-cdsp-pas", .data = &sm8150_cdsp_resource},
 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource},
+	{ .compatible = "qcom,sm7150-adsp-pas", .data = &sm8350_adsp_resource},
+	{ .compatible = "qcom,sm7150-cdsp-pas", .data = &sm6350_cdsp_resource},
+	{ .compatible = "qcom,sm7150-mpss-pas", .data = &mpss_resource_init},
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource},
 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource},
 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init},

@@ -15,6 +15,8 @@
 #include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/uio_driver.h>
+#include <linux/remoteproc.h>
 
 #define QCOM_RMTFS_MEM_DEV_MAX	(MINORMASK + 1)
 #define NUM_MAX_VMIDS		2
@@ -24,6 +26,7 @@ static dev_t qcom_rmtfs_mem_major;
 struct qcom_rmtfs_mem {
 	struct device dev;
 	struct cdev cdev;
+	struct uio_info uio;
 
 	void *base;
 	phys_addr_t addr;
@@ -129,10 +132,9 @@ static const struct class rmtfs_class = {
 	.name           = "rmtfs",
 };
 
-static int qcom_rmtfs_mem_mmap(struct file *filep, struct vm_area_struct *vma)
+static int qcom_rmtfs_mem_map(struct qcom_rmtfs_mem *rmtfs_mem,
+			      struct vm_area_struct *vma)
 {
-	struct qcom_rmtfs_mem *rmtfs_mem = filep->private_data;
-
 	if (vma->vm_end - vma->vm_start > rmtfs_mem->size) {
 		dev_dbg(&rmtfs_mem->dev,
 			"vm_end[%lu] - vm_start[%lu] [%lu] > mem->size[%pa]\n",
@@ -147,6 +149,11 @@ static int qcom_rmtfs_mem_mmap(struct file *filep, struct vm_area_struct *vma)
 			       rmtfs_mem->addr >> PAGE_SHIFT,
 			       vma->vm_end - vma->vm_start,
 			       vma->vm_page_prot);
+}
+
+static int qcom_rmtfs_mem_mmap(struct file *filep, struct vm_area_struct *vma)
+{
+	return qcom_rmtfs_mem_map(filep->private_data, vma);
 }
 
 static const struct file_operations qcom_rmtfs_mem_fops = {
@@ -166,6 +173,63 @@ static void qcom_rmtfs_mem_release_device(struct device *dev)
 							dev);
 
 	kfree(rmtfs_mem);
+}
+
+/*
+ * sweet: el rmt_storage del vendor 4.14 de sweet (RR) no conoce
+ * /dev/qcom_rmtfs_memN; busca un UIO llamado "rmtfs" con versión "1.0"
+ * (msm_sharedmem de los kernels de Qualcomm) y lee maps/map0/{addr,size}
+ * para contestar al módem y hacer mmap del búfer. Se publica el mismo búfer,
+ * ya asignado a HLOS + MSS por qcom_scm_assign_mem(), también como UIO.
+ */
+static int qcom_rmtfs_uio_mmap(struct uio_info *info, struct vm_area_struct *vma)
+{
+	struct qcom_rmtfs_mem *rmtfs_mem = container_of(info, struct qcom_rmtfs_mem, uio);
+
+	return qcom_rmtfs_mem_map(rmtfs_mem, vma);
+}
+
+static void qcom_rmtfs_uio_register(struct platform_device *pdev,
+				    struct qcom_rmtfs_mem *rmtfs_mem)
+{
+	struct uio_info *info = &rmtfs_mem->uio;
+	struct device *parent;
+	int ret;
+
+	if (!IS_REACHABLE(CONFIG_UIO) ||
+	    !of_property_read_bool(pdev->dev.of_node, "vortex,rmtfs-uio"))
+		return;
+
+	if (!rmtfs_mem->size || !IS_ALIGNED(rmtfs_mem->addr, PAGE_SIZE) ||
+	    !IS_ALIGNED(rmtfs_mem->size, PAGE_SIZE)) {
+		dev_warn(&pdev->dev, "RMTFS region is not page-aligned for UIO\n");
+		return;
+	}
+
+	info->name = "rmtfs";
+	info->version = "1.0";
+	info->irq = UIO_IRQ_NONE;
+	info->mmap = qcom_rmtfs_uio_mmap;
+	info->mem[0].name = "rmtfs";
+	info->mem[0].addr = rmtfs_mem->addr;
+	info->mem[0].size = rmtfs_mem->size;
+	info->mem[0].memtype = UIO_MEM_PHYS;
+
+	/*
+	 * Con la capa msm_subsys, el UIO cuelga de
+	 * /sys/devices/platform/soc/0.qcom,rmtfs_sharedmem como en 4.14, para
+	 * que rmt_storage reciba la etiqueta vendor_sysfs_uio_file.
+	 */
+	parent = vortex_legacy_soc_child("0.qcom,rmtfs_sharedmem");
+	if (IS_ERR(parent))
+		parent = &pdev->dev;
+
+	ret = uio_register_device(parent, info);
+	if (ret)
+		dev_warn(&pdev->dev, "failed to register RMTFS UIO: %d\n", ret);
+	else
+		dev_info(&pdev->dev, "registered RMTFS UIO %pa+%pa (client %u)\n",
+			 &rmtfs_mem->addr, &rmtfs_mem->size, rmtfs_mem->client_id);
 }
 
 static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
@@ -278,6 +342,8 @@ static int qcom_rmtfs_mem_probe(struct platform_device *pdev)
 		}
 	}
 
+	qcom_rmtfs_uio_register(pdev, rmtfs_mem);
+
 	dev_set_drvdata(&pdev->dev, rmtfs_mem);
 
 	return 0;
@@ -294,6 +360,9 @@ static void qcom_rmtfs_mem_remove(struct platform_device *pdev)
 {
 	struct qcom_rmtfs_mem *rmtfs_mem = dev_get_drvdata(&pdev->dev);
 	struct qcom_scm_vmperm perm;
+
+	if (IS_REACHABLE(CONFIG_UIO))
+		uio_unregister_device(&rmtfs_mem->uio);
 
 	if (rmtfs_mem->perms) {
 		perm.vmid = QCOM_SCM_VMID_HLOS;

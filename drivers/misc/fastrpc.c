@@ -10,6 +10,8 @@
 #include <linux/idr.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
+#include <linux/mm.h>
+#include <linux/mman.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of.h>
@@ -49,6 +51,8 @@
 #define ADSP_MMAP_HEAP_ADDR  4
 /* MAP static DMA buffer on DSP User PD */
 #define ADSP_MMAP_DMA_BUFFER  6
+/* sweet: memoria para el proceso de audio del ADSP (4.14) */
+#define ADSP_MMAP_REMOTE_HEAP_ADDR 8
 /* Add memory to userPD pool, for user heap */
 #define ADSP_MMAP_ADD_PAGES 0x1000
 /* Add memory to userPD pool, for LLC heap */
@@ -280,9 +284,15 @@ struct fastrpc_channel_ctx {
 	/* Audio PD reserved remote heap region */
 	phys_addr_t remote_heap_addr;
 	u64 remote_heap_size;
+	/* sweet: lo que se dio al crearlo y los trozos que pidió después */
+	u64 remote_heap_init;
+	struct list_head remote_heap_maps;
 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
 	struct fastrpc_device *secure_fdevice;
 	struct fastrpc_device *fdevice;
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	struct fastrpc_device *vx_legacy_fdevice;
+#endif
 	bool secure;
 	bool unsigned_support;
 	u64 dma_mask;
@@ -308,6 +318,8 @@ struct fastrpc_user {
 	int client_id;
 	int pd;
 	bool is_secure_dev;
+	/* sweet: quien creó el proceso de audio, único que pide su memoria */
+	bool audio_pd;
 	/* Lock for lists */
 	spinlock_t lock;
 	/* lock for allocations */
@@ -470,12 +482,23 @@ static int fastrpc_remote_heap_alloc(struct fastrpc_user *fl, struct device *dev
 	return  __fastrpc_buf_alloc(fl, rdev, size, obuf);
 }
 
+/* sweet: trozo de la memoria cedida al proceso de audio (vx_heap_mmap()) */
+struct vx_heap_map {
+	struct list_head node;
+	phys_addr_t phys;
+	u64 size;
+	u64 raddr;	/* 0 mientras se negocia con el DSP */
+};
+
 static void fastrpc_channel_ctx_free(struct kref *ref)
 {
 	struct fastrpc_channel_ctx *cctx;
+	struct vx_heap_map *h, *n;
 
 	cctx = container_of(ref, struct fastrpc_channel_ctx, refcount);
 
+	list_for_each_entry_safe(h, n, &cctx->remote_heap_maps, node)
+		kfree(h);
 	idr_destroy(&cctx->ctx_idr);
 	kfree(cctx);
 }
@@ -1486,8 +1509,17 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	 */
 	spin_lock_irqsave(&cctx->lock, flags);
 	if (!cctx->audio_init_mem) {
+		/*
+		 * sweet: solo lo que pide adsprpcd (2 MiB), como el 4.14. Con
+		 * toda la zona de golpe el DSP la gasta de 3 en 3 MiB sin poder
+		 * devolverla: a la tercera apertura, ENOMEMORY y se reinicia.
+		 */
+		cctx->remote_heap_init = cctx->remote_heap_size;
+		if (init.memlen)
+			cctx->remote_heap_init = min_t(u64, PAGE_ALIGN((u64)init.memlen),
+						       cctx->remote_heap_size);
 		pages[0].addr = cctx->remote_heap_addr;
-		pages[0].size = cctx->remote_heap_size;
+		pages[0].size = cctx->remote_heap_init;
 		cctx->audio_init_mem = true;
 		inbuf.pageslen = 1;
 		sent_heap = true;
@@ -1508,6 +1540,7 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	if (err)
 		goto err_invoke;
 
+	fl->audio_pd = true;
 	kfree(args);
 	kfree(name);
 
@@ -1690,6 +1723,12 @@ static int fastrpc_release_current_dsp_process(struct fastrpc_user *fl)
 				       sc, &args[0]);
 }
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+static void (*vx_legacy_log_fn)(struct fastrpc_user *fl, const char *what);
+static bool vx_legacy_tgid = true;
+module_param(vx_legacy_tgid, bool, 0644);
+#endif
+
 static int fastrpc_device_release(struct inode *inode, struct file *file)
 {
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
@@ -1697,6 +1736,10 @@ static int fastrpc_device_release(struct inode *inode, struct file *file)
 	struct fastrpc_invoke_ctx *ctx, *n;
 	int release_err;
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	if (vx_legacy_log_fn)
+		vx_legacy_log_fn(fl, "release");
+#endif
 	release_err = fastrpc_release_current_dsp_process(fl);
 
 	/*
@@ -1762,11 +1805,29 @@ static int fastrpc_device_open(struct inode *inode, struct file *filp)
 		return -EBUSY;
 	}
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	/*
+	 * El DSP del vendor (ABI de msm-4.14) identifica cada proceso por su
+	 * tgid, que downstream envía en msg->pid y en el INIT/attach. Upstream
+	 * envía el índice de sesión + 1, que depende del orden de apertura:
+	 * si adsprpcd sensorspd abre antes que adsprpcd (rootpd), el listener
+	 * de sensores recibe el id 1, el PD de sensores no termina de iniciar
+	 * y su perro guardián tira el ADSP a los 40 s ("USER-PD DOG detects
+	 * stalled initialization"). Con el tgid no hay colisión.
+	 */
+	if (vx_legacy_tgid && fdevice == cctx->vx_legacy_fdevice)
+		fl->client_id = current->tgid;
+#endif
+
 	spin_lock_irqsave(&cctx->lock, flags);
 	list_add_tail(&fl->user, &cctx->users);
 	spin_unlock_irqrestore(&cctx->lock, flags);
 	kref_init(&fl->refcount);
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	if (vx_legacy_log_fn)
+		vx_legacy_log_fn(fl, "open");
+#endif
 	return 0;
 }
 
@@ -2368,6 +2429,734 @@ static struct platform_driver fastrpc_cb_driver = {
 	},
 };
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+/*
+ * sweet: ABI "adsprpc" de los kernels msm-4.14 sobre este driver.
+ *
+ * La libadsprpc.so del vendor (RR/MIUI de sweet) solo abre /dev/adsprpc-smd
+ * (y cdsprpc-smd, ...) con los ioctl del driver adsprpc de Qualcomm. Sin
+ * ese canal, adsprpcd_sensorspd no se engancha al dominio de sensores del
+ * ADSP y el perro guardián del DSP reinicia el ADSP ("USER-PD DOG detects
+ * stalled init"). El protocolo con el DSP es el mismo; aquí solo se
+ * traducen los ioctl (estructuras de adsprpc_shared.h de sm6150, 64 bits).
+ */
+struct vx_remote_buf {
+	u64 pv;
+	u64 len;
+};
+
+union vx_remote_arg {
+	struct vx_remote_buf buf;
+	u32 h;
+};
+
+struct vx_invoke {
+	u32 handle;
+	u32 sc;
+	u64 pra;
+};
+
+struct vx_invoke_crc {
+	struct vx_invoke inv;
+	u64 fds;
+	u64 attrs;
+	u64 crc;
+};
+
+struct vx_init {
+	u32 flags;
+	u64 file;
+	u32 filelen;
+	s32 filefd;
+	u64 mem;
+	u32 memlen;
+	s32 memfd;
+};
+
+struct vx_init_attrs {
+	struct vx_init init;
+	s32 attrs;
+	u32 siglen;
+};
+
+struct vx_mmap {
+	s32 fd;
+	u32 flags;
+	u64 vaddrin;
+	u64 size;
+	u64 vaddrout;
+};
+
+struct vx_munmap {
+	u64 vaddrout;
+	u64 size;
+};
+
+struct vx_munmap_fd {
+	s32 fd;
+	u32 flags;
+	u64 va;
+	s64 len;
+};
+
+struct vx_control {
+	u32 req;
+	u32 v[2];
+};
+
+static_assert(sizeof(union vx_remote_arg) == 16);
+static_assert(sizeof(struct vx_invoke) == 16);
+static_assert(sizeof(struct vx_init) == 40);
+static_assert(sizeof(struct vx_init_attrs) == 48);
+static_assert(sizeof(struct vx_mmap) == 32);
+static_assert(sizeof(struct vx_munmap_fd) == 24);
+static_assert(sizeof(struct vx_control) == 12);
+
+#define VX_IOCTL_INVOKE		_IOWR('R', 1, struct vx_invoke)
+#define VX_IOCTL_MMAP		_IOWR('R', 2, struct vx_mmap)
+#define VX_IOCTL_MUNMAP		_IOWR('R', 3, struct vx_munmap)
+#define VX_IOCTL_INVOKE_FD	_IOWR('R', 4, u8[24])
+#define VX_IOCTL_SETMODE	_IOWR('R', 5, u32)
+#define VX_IOCTL_INIT		_IOWR('R', 6, struct vx_init)
+#define VX_IOCTL_INVOKE_ATTRS	_IOWR('R', 7, u8[32])
+#define VX_IOCTL_GETINFO	_IOWR('R', 8, u32)
+#define VX_IOCTL_INIT_ATTRS	_IOWR('R', 10, struct vx_init_attrs)
+#define VX_IOCTL_INVOKE_CRC	_IOWR('R', 11, struct vx_invoke_crc)
+#define VX_IOCTL_CONTROL	_IOWR('R', 12, struct vx_control)
+#define VX_IOCTL_MUNMAP_FD	_IOWR('R', 13, struct vx_munmap_fd)
+#define VX_IOCTL_MMAP_64	_IOWR('R', 14, struct vx_mmap)
+#define VX_IOCTL_MUNMAP_64	_IOWR('R', 15, struct vx_munmap)
+/* GET_DSP_INFO: n.º 16 con 7 atributos (sm6150) o n.º 17 por atributo (libs nuevas) */
+#define VX_IOCTL_DSP_CAPS	_IOWR('R', 16, u32[8])
+#define VX_IOCTL_CAPABILITY	_IOWR('R', 17, u32[3])
+
+#define VX_INIT_ATTACH		0
+#define VX_INIT_CREATE		1
+#define VX_INIT_CREATE_STATIC	2
+#define VX_INIT_ATTACH_SENSORS	3
+
+/*
+ * Activación por niveles desde /sys/module/fastrpc/parameters (para
+ * depurar sin perder el arranque): 0 = la capa responde -ENODEV,
+ * 1 = sin búferes por fd (dma-buf/ION), 2 = los búferes por fd se pasan
+ * por copia (como un puntero normal), 3 = se mapean en el DSP.
+ *
+ * Por qué 2 por defecto: adsprpc limpiaba/invalidaba la caché de los
+ * búferes ION en cada llamada; este driver los mapea una vez y no lo hace,
+ * así que el DSP leía datos viejos (SNS_REG_INIT fallaba al leer el
+ * registro de sensores). La copia usa el búfer coherente del propio driver.
+ */
+static int vx_legacy_level = 2;
+module_param(vx_legacy_level, int, 0644);
+static bool vx_legacy_trace;
+module_param(vx_legacy_trace, bool, 0644);
+
+#define VX_CONTROL_LATENCY	1
+#define VX_CONTROL_SMMU		2
+#define VX_CONTROL_KALLOC	3
+
+/*
+ * Las funciones de este driver que leen su estructura del usuario se llaman
+ * con una copia traducida en una página anónima del propio proceso (el
+ * ioctl corre en su contexto), sin modificar su código.
+ */
+static void __user *vx_bounce(const void *src, size_t len, unsigned long *addr)
+{
+	unsigned long a;
+
+	a = vm_mmap(NULL, 0, PAGE_SIZE, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS, 0);
+	if (IS_ERR_VALUE(a))
+		return NULL;
+	if (copy_to_user((void __user *)a, src, len)) {
+		vm_munmap(a, PAGE_SIZE);
+		return NULL;
+	}
+	*addr = a;
+	return (void __user *)a;
+}
+
+static int vx_legacy_invoke(struct fastrpc_user *fl, void __user *argp,
+			    size_t sz)
+{
+	struct vx_invoke_crc inv = {};
+	struct fastrpc_invoke_args *args = NULL;
+	union vx_remote_arg *pra = NULL;
+	s32 *fds = NULL;
+	u32 *attrs = NULL;
+	u32 n, nbufs, i;
+	int err;
+
+	if (copy_from_user(&inv, argp, sz))
+		return -EFAULT;
+
+	n = REMOTE_SCALARS_LENGTH(inv.inv.sc);
+	nbufs = REMOTE_SCALARS_INBUFS(inv.inv.sc) +
+		REMOTE_SCALARS_OUTBUFS(inv.inv.sc);
+	if (n) {
+		err = -ENOMEM;
+		pra = kcalloc(n, sizeof(*pra), GFP_KERNEL);
+		args = kcalloc(n, sizeof(*args), GFP_KERNEL);
+		if (!pra || !args)
+			goto out;
+		err = -EFAULT;
+		if (copy_from_user(pra, u64_to_user_ptr(inv.inv.pra),
+				   n * sizeof(*pra)))
+			goto out;
+		if (inv.fds) {
+			err = -ENOMEM;
+			fds = kcalloc(n, sizeof(*fds), GFP_KERNEL);
+			if (!fds)
+				goto out;
+			err = -EFAULT;
+			if (copy_from_user(fds, u64_to_user_ptr(inv.fds),
+					   n * sizeof(*fds)))
+				goto out;
+		}
+		if (inv.attrs) {
+			err = -ENOMEM;
+			attrs = kcalloc(n, sizeof(*attrs), GFP_KERNEL);
+			if (!attrs)
+				goto out;
+			err = -EFAULT;
+			if (copy_from_user(attrs, u64_to_user_ptr(inv.attrs),
+					   n * sizeof(*attrs)))
+				goto out;
+		}
+		for (i = 0; i < n; i++) {
+			s32 fd = fds ? fds[i] : -1;
+
+			if (fd > 0 && vx_legacy_level < 2) {
+				err = -EOPNOTSUPP;
+				goto out;
+			}
+			if (fd > 0 && vx_legacy_level < 3 && i < nbufs &&
+			    pra[i].buf.pv)
+				fd = -1;
+			if (i < nbufs) {
+				args[i].ptr = pra[i].buf.pv;
+				args[i].length = pra[i].buf.len;
+				args[i].fd = fd > 0 ? fd : -1;
+				args[i].attr = attrs ? attrs[i] : 0;
+			} else {
+				/*
+				 * Handle remoto de 32 bits: este driver pone
+				 * args.fd en los 4 primeros bytes del argumento
+				 * remoto, donde el DSP espera el handle.
+				 */
+				args[i].fd = fd > 0 ? fd : (s32)pra[i].h;
+			}
+		}
+	}
+
+	err = fastrpc_internal_invoke(fl, false, inv.inv.handle, inv.inv.sc,
+				      args);
+out:
+	kfree(attrs);
+	kfree(fds);
+	kfree(args);
+	kfree(pra);
+	return err;
+}
+
+static int vx_legacy_init(struct fastrpc_user *fl, void __user *argp,
+			  size_t sz)
+{
+	struct vx_init_attrs ia = {};
+	unsigned long ua;
+	void __user *u;
+	int err;
+
+	if (copy_from_user(&ia, argp, sz))
+		return -EFAULT;
+
+	switch (ia.init.flags) {
+	case VX_INIT_ATTACH:
+		return fastrpc_init_attach(fl, ROOT_PD);
+	case VX_INIT_ATTACH_SENSORS:
+		return fastrpc_init_attach(fl, SENSORS_PD);
+	case VX_INIT_CREATE: {
+		struct fastrpc_init_create c = {
+			.filelen = ia.init.filelen,
+			.filefd = ia.init.filefd,
+			.attrs = ia.attrs,
+			.siglen = ia.siglen,
+			.file = ia.init.file,
+		};
+
+		u = vx_bounce(&c, sizeof(c), &ua);
+		if (!u)
+			return -ENOMEM;
+		err = fastrpc_init_create_process(fl, u);
+		vm_munmap(ua, PAGE_SIZE);
+		return err;
+	}
+	case VX_INIT_CREATE_STATIC: {
+		struct fastrpc_init_create_static s = {
+			.memlen = ia.init.memlen,
+			.name = ia.init.file,
+		};
+		long len = strnlen_user(u64_to_user_ptr(ia.init.file), 64);
+
+		/* Sin memoria cedida al DSP en el DT no hay proceso de audio */
+		if (!fl->cctx->remote_heap_size)
+			return -ENOTTY;
+		if (len <= 0)
+			return -EFAULT;
+		s.namelen = len;
+		u = vx_bounce(&s, sizeof(s), &ua);
+		if (!u)
+			return -ENOMEM;
+		err = fastrpc_init_create_static_process(fl, u);
+		vm_munmap(ua, PAGE_SIZE);
+		return err;
+	}
+	}
+	return -ENOTTY;
+}
+
+static int vx_mmap_dsp(struct fastrpc_user *fl, u32 flags, u64 vaddr,
+		       u64 addr, u64 size, u64 *raddr)
+{
+	struct fastrpc_invoke_args args[3] = {};
+	struct fastrpc_mmap_req_msg req_msg = {};
+	struct fastrpc_mmap_rsp_msg rsp_msg = {};
+	struct fastrpc_phy_page pages = { .addr = addr, .size = size };
+	int err;
+
+	req_msg.client_id = fl->client_id;
+	req_msg.flags = flags;
+	req_msg.vaddr = vaddr;
+	req_msg.num = sizeof(pages);
+
+	args[0].ptr = (u64)(uintptr_t)&req_msg;
+	args[0].length = sizeof(req_msg);
+	args[1].ptr = (u64)(uintptr_t)&pages;
+	args[1].length = sizeof(pages);
+	args[2].ptr = (u64)(uintptr_t)&rsp_msg;
+	args[2].length = sizeof(rsp_msg);
+
+	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
+			FASTRPC_SCALARS(FASTRPC_RMID_INIT_MMAP, 2, 1), args);
+	if (!err)
+		*raddr = rsp_msg.vaddr;
+	return err;
+}
+
+/* Mapeo de un dma-buf (ION) del usuario en el DSP, como hacía adsprpc. */
+static int vx_mmap_fd(struct fastrpc_user *fl, struct vx_mmap *m)
+{
+	struct fastrpc_map *map = NULL;
+	int err;
+
+	err = fastrpc_map_create(fl, m->fd, m->size, 0, &map, true, 0);
+	if (err)
+		return err;
+
+	err = vx_mmap_dsp(fl, m->flags, m->vaddrin, map->dma_addr, map->size,
+			  &m->vaddrout);
+	if (err) {
+		fastrpc_map_put(map);
+		return err;
+	}
+	map->raddr = m->vaddrout;
+	return 0;
+}
+
+static int vx_munmap_dsp(struct fastrpc_user *fl, u64 vaddr, u64 size)
+{
+	struct fastrpc_invoke_args args[1] = {};
+	struct fastrpc_munmap_req_msg req_msg = {
+		.client_id = fl->client_id,
+		.vaddr = vaddr,
+		.size = size,
+	};
+
+	args[0].ptr = (u64)(uintptr_t)&req_msg;
+	args[0].length = sizeof(req_msg);
+	return fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
+			FASTRPC_SCALARS(FASTRPC_RMID_INIT_MUNMAP, 1, 0), args);
+}
+
+/*
+ * Memoria del proceso de audio del ADSP (ADSP_MMAP_REMOTE_HEAP_ADDR): pide un
+ * trozo cuando carga un módulo (Dolby, 3 MiB) y lo devuelve al cerrar el sonido.
+ * Salen de la zona del DT, que es suya desde que arranca el canal; aquí solo se
+ * lleva la cuenta. Como en el 4.14, los trozos son del canal y no de adsprpcd:
+ * siguen en uso aunque este se reinicie.
+ */
+static int vx_heap_mmap(struct fastrpc_user *fl, struct vx_mmap *m)
+{
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct vx_heap_map *h, *i;
+	struct list_head *sitio;
+	unsigned long flags;
+	u64 fin, raddr = 0;
+	int err;
+
+	if (!fl->audio_pd)
+		return -EPERM;
+	if (!m->size || m->size > cctx->remote_heap_size)
+		return -EINVAL;
+	h = kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return -ENOMEM;
+	h->size = PAGE_ALIGN(m->size);
+	fin = cctx->remote_heap_addr + cctx->remote_heap_size;
+
+	/* Primer hueco: la lista va por orden de dirección */
+	spin_lock_irqsave(&cctx->lock, flags);
+	h->phys = ALIGN(cctx->remote_heap_addr + cctx->remote_heap_init, SZ_1M);
+	sitio = &cctx->remote_heap_maps;
+	list_for_each_entry(i, &cctx->remote_heap_maps, node) {
+		if (h->phys + h->size <= i->phys) {
+			sitio = &i->node;
+			break;
+		}
+		h->phys = ALIGN(i->phys + i->size, SZ_1M);
+	}
+	err = h->phys + h->size > fin ? -ENOMEM : 0;
+	if (!err)
+		list_add_tail(&h->node, sitio);
+	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (err) {
+		pr_warn_ratelimited("fastrpc: sin memoria para el proceso de audio (%llu KiB)\n",
+				    h->size >> 10);
+		kfree(h);
+		return err;
+	}
+
+	err = vx_mmap_dsp(fl, m->flags, 0, h->phys, h->size, &raddr);
+	/* Sin respuesta no se sabe si el DSP la usa: el trozo queda ocupado */
+	if (err == -ETIMEDOUT)
+		return err;
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (err)
+		list_del(&h->node);
+	else
+		h->raddr = raddr;
+	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (err)
+		kfree(h);
+	else
+		m->vaddrout = raddr;
+	return err;
+}
+
+static int vx_heap_munmap(struct fastrpc_user *fl, u64 raddr, u64 size)
+{
+	struct fastrpc_channel_ctx *cctx = fl->cctx;
+	struct vx_heap_map *h = NULL, *i;
+	unsigned long flags;
+	int err;
+
+	if (!fl->audio_pd)
+		return -ENOENT;
+	/* La memoria con la que se creó no se devuelve (is_filemap en el 4.14) */
+	if (!raddr)
+		return -ENOTTY;
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	list_for_each_entry(i, &cctx->remote_heap_maps, node) {
+		if (i->raddr == raddr && i->size == PAGE_ALIGN(size)) {
+			h = i;
+			h->raddr = 0;	/* reclamado: nadie más lo suelta */
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (!h)
+		return -ENOENT;
+
+	err = vx_munmap_dsp(fl, raddr, h->size);
+
+	spin_lock_irqsave(&cctx->lock, flags);
+	if (err)
+		h->raddr = raddr;
+	else
+		list_del(&h->node);
+	spin_unlock_irqrestore(&cctx->lock, flags);
+	if (!err)
+		kfree(h);
+	return err;
+}
+
+/* Busca y suelta un mapeo de fd por dirección remota (o por fd si fd > 0). */
+static int vx_unmap_fd(struct fastrpc_user *fl, s32 fd, u64 raddr)
+{
+	struct fastrpc_map *map = NULL, *iter;
+	u64 m_raddr = 0, m_size = 0;
+	int err;
+
+	/*
+	 * sweet: el mapeo se reclama dentro del lock
+	 * (raddr = 0) para que dos MUNMAP concurrentes no lo suelten dos
+	 * veces ni lo lean ya liberado; si el DSP rechaza el munmap se
+	 * devuelve a su estado.
+	 */
+	spin_lock(&fl->lock);
+	list_for_each_entry(iter, &fl->maps, node) {
+		if (iter->raddr && ((fd > 0 && iter->fd == fd) ||
+				    (fd <= 0 && iter->raddr == raddr))) {
+			map = iter;
+			m_raddr = map->raddr;
+			m_size = map->size;
+			map->raddr = 0;
+			break;
+		}
+	}
+	spin_unlock(&fl->lock);
+	if (!map)
+		return -ENOENT;
+
+	err = vx_munmap_dsp(fl, m_raddr, m_size);
+	if (!err) {
+		fastrpc_map_put(map);
+	} else {
+		spin_lock(&fl->lock);
+		map->raddr = m_raddr;
+		spin_unlock(&fl->lock);
+	}
+	return err;
+}
+
+static long vx_legacy_ioctl_inner(struct file *file, unsigned int cmd,
+				  unsigned long arg);
+
+/*
+ * Diagnóstico de las caídas del PD de sensores (USER-PD DOG): registra sin
+ * límite de tasa los INIT/attach con su resultado y los errores de las
+ * invocaciones, con pid y hora, para ver qué pasa entre el arranque del
+ * ADSP y el perro guardián.
+ */
+static bool vx_legacy_log;
+module_param(vx_legacy_log, bool, 0644);
+
+static void vx_legacy_log_impl(struct fastrpc_user *fl, const char *what)
+{
+	if (vx_legacy_log)
+		pr_info("VXFR %d %s: %s dominio %d pd %d id %d\n", current->tgid,
+			current->comm, what, fl->cctx->domain_id, fl->pd,
+			fl->client_id);
+}
+
+static long vx_legacy_ioctl(struct file *file, unsigned int cmd,
+			    unsigned long arg)
+{
+	static DEFINE_RATELIMIT_STATE(rs, 5 * HZ, 200);
+	struct fastrpc_user *fl = file->private_data;
+	u32 flags = 0;
+	long ret;
+
+	if (vx_legacy_log && (cmd == VX_IOCTL_INIT || cmd == VX_IOCTL_INIT_ATTRS))
+		if (get_user(flags, (u32 __user *)arg))
+			flags = ~0u;
+
+	ret = vx_legacy_ioctl_inner(file, cmd, arg);
+
+	if (!vx_legacy_log)
+		return ret;
+	if (cmd == VX_IOCTL_INIT || cmd == VX_IOCTL_INIT_ATTRS)
+		pr_info("VXFR %d %s: INIT%s flags %u pd %d -> %ld\n",
+			current->tgid, current->comm,
+			cmd == VX_IOCTL_INIT_ATTRS ? "_ATTRS" : "", flags,
+			fl->pd, ret);
+	else if (ret && ret != -ERESTARTSYS && __ratelimit(&rs))
+		pr_info("VXFR %d/%d %s: ioctl nr %u pd %d -> %ld\n",
+			current->tgid, current->pid, current->comm,
+			_IOC_NR(cmd), fl->pd, ret);
+	return ret;
+}
+
+static long vx_legacy_ioctl_inner(struct file *file, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct fastrpc_user *fl = file->private_data;
+	void __user *argp = (void __user *)arg;
+	unsigned long ua;
+	void __user *u;
+	u32 val;
+	int err;
+
+	if (vx_legacy_trace)
+		pr_info_ratelimited("sweet adsprpc: %s ioctl nr %u tam %u\n",
+				    current->comm, _IOC_NR(cmd), _IOC_SIZE(cmd));
+	if (vx_legacy_level <= 0)
+		return -ENODEV;
+
+	switch (cmd) {
+	case VX_IOCTL_INVOKE:
+		return vx_legacy_invoke(fl, argp, sizeof(struct vx_invoke));
+	case VX_IOCTL_INVOKE_FD:
+		return vx_legacy_invoke(fl, argp, 24);
+	case VX_IOCTL_INVOKE_ATTRS:
+		return vx_legacy_invoke(fl, argp, 32);
+	case VX_IOCTL_INVOKE_CRC:
+		return vx_legacy_invoke(fl, argp, sizeof(struct vx_invoke_crc));
+	case VX_IOCTL_INIT:
+		return vx_legacy_init(fl, argp, sizeof(struct vx_init));
+	case VX_IOCTL_INIT_ATTRS:
+		return vx_legacy_init(fl, argp, sizeof(struct vx_init_attrs));
+	case VX_IOCTL_GETINFO:
+		/* entrada: dominio pedido; salida: 1 = SMMU activa */
+		if (get_user(val, (u32 __user *)argp))
+			return -EFAULT;
+		if (val != fl->cctx->domain_id)
+			return -EINVAL;
+		return put_user(1u, (u32 __user *)argp);
+	case VX_IOCTL_SETMODE:
+		return 0;
+	case VX_IOCTL_CAPABILITY: {
+		/* {dominio, atributo, capacidad}: solo DOMAIN_SUPPORT (0) */
+		u32 c[3];
+
+		if (copy_from_user(c, argp, sizeof(c)))
+			return -EFAULT;
+		if (c[0] != fl->cctx->domain_id)
+			return -EINVAL;
+		c[2] = c[1] == 0;
+		return copy_to_user(argp, c, sizeof(c)) ? -EFAULT : 0;
+	}
+	case VX_IOCTL_DSP_CAPS: {
+		u32 c[8] = {};
+
+		if (get_user(c[0], (u32 __user *)argp))
+			return -EFAULT;
+		if (c[0] != fl->cctx->domain_id)
+			return -EINVAL;
+		c[1] = 1;
+		return copy_to_user(argp, c, sizeof(c)) ? -EFAULT : 0;
+	}
+	case VX_IOCTL_CONTROL: {
+		struct vx_control c;
+
+		if (copy_from_user(&c, argp, sizeof(c)))
+			return -EFAULT;
+		switch (c.req) {
+		case VX_CONTROL_LATENCY:
+		case VX_CONTROL_SMMU:
+			return 0;
+		case VX_CONTROL_KALLOC:
+			c.v[0] = 1;
+			return copy_to_user(argp, &c, sizeof(c)) ? -EFAULT : 0;
+		}
+		return -ENOTTY;
+	}
+	case VX_IOCTL_MMAP:
+	case VX_IOCTL_MMAP_64: {
+		struct vx_mmap m;
+
+		if (copy_from_user(&m, argp, sizeof(m)))
+			return -EFAULT;
+		if (m.flags == ADSP_MMAP_REMOTE_HEAP_ADDR) {
+			err = vx_heap_mmap(fl, &m);
+		} else if (m.fd > 0 && m.flags != ADSP_MMAP_ADD_PAGES) {
+			if (vx_legacy_level < 2)
+				return -EOPNOTSUPP;
+			/*
+			 * sweet: con fd solo los mapeos de
+			 * memoria del usuario (0 y DMA_BUFFER). HEAP_ADDR y el
+			 * resto son heaps del DSP que en 4.14 salían de memoria
+			 * del kernel: no deben apuntar a un dma-buf de una app.
+			 */
+			if (m.flags != 0 && m.flags != ADSP_MMAP_DMA_BUFFER) {
+				pr_warn_ratelimited("fastrpc: %s: MMAP fd=%d flags=0x%x rechazado\n",
+						    current->comm, m.fd, m.flags);
+				return -EINVAL;
+			}
+			err = vx_mmap_fd(fl, &m);
+		} else {
+			struct fastrpc_req_mmap r = {
+				.fd = -1,
+				.flags = m.flags,
+				.size = m.size,
+			};
+
+			u = vx_bounce(&r, sizeof(r), &ua);
+			if (!u)
+				return -ENOMEM;
+			err = fastrpc_req_mmap(fl, u);
+			if (!err && copy_from_user(&r, u, sizeof(r)))
+				err = -EFAULT;
+			vm_munmap(ua, PAGE_SIZE);
+			m.vaddrout = r.vaddrout;
+		}
+		if (err)
+			return err;
+		return copy_to_user(argp, &m, sizeof(m)) ? -EFAULT : 0;
+	}
+	case VX_IOCTL_MUNMAP:
+	case VX_IOCTL_MUNMAP_64: {
+		struct vx_munmap m;
+		struct fastrpc_req_munmap r;
+
+		if (copy_from_user(&m, argp, sizeof(m)))
+			return -EFAULT;
+		err = vx_heap_munmap(fl, m.vaddrout, m.size);
+		if (err != -ENOENT)
+			return err;
+		if (!vx_unmap_fd(fl, -1, m.vaddrout))
+			return 0;
+		r.vaddrout = m.vaddrout;
+		r.size = m.size;
+		u = vx_bounce(&r, sizeof(r), &ua);
+		if (!u)
+			return -ENOMEM;
+		err = fastrpc_req_munmap(fl, u);
+		vm_munmap(ua, PAGE_SIZE);
+		return err;
+	}
+	case VX_IOCTL_MUNMAP_FD: {
+		struct vx_munmap_fd m;
+
+		if (copy_from_user(&m, argp, sizeof(m)))
+			return -EFAULT;
+		err = vx_unmap_fd(fl, m.fd, 0);
+		return err == -ENOENT ? 0 : err;
+	}
+	}
+
+	dev_info_ratelimited(fl->sctx->dev, "sweet adsprpc: ioctl 0x%x no soportado\n", cmd);
+	return -ENOTTY;
+}
+
+static const struct file_operations vx_legacy_fops = {
+	.open = fastrpc_device_open,
+	.release = fastrpc_device_release,
+	.unlocked_ioctl = vx_legacy_ioctl,
+};
+
+/* /dev/<dominio>rpc-smd, el nombre que busca libadsprpc. */
+static void vx_legacy_register(struct device *dev,
+			       struct fastrpc_channel_ctx *cctx,
+			       const char *domain)
+{
+	struct fastrpc_device *fdev;
+
+	fdev = devm_kzalloc(dev, sizeof(*fdev), GFP_KERNEL);
+	if (!fdev)
+		return;
+	fdev->cctx = cctx;
+	fdev->secure = cctx->secure;
+	fdev->miscdev.minor = MISC_DYNAMIC_MINOR;
+	fdev->miscdev.fops = &vx_legacy_fops;
+	fdev->miscdev.name = devm_kasprintf(dev, GFP_KERNEL, "%srpc-smd",
+					    domain);
+	if (!fdev->miscdev.name)
+		return;
+	if (misc_register(&fdev->miscdev)) {
+		dev_warn(dev, "sweet adsprpc: no se pudo crear /dev/%s\n",
+			 fdev->miscdev.name);
+		return;
+	}
+	cctx->vx_legacy_fdevice = fdev;
+	vx_legacy_log_fn = vx_legacy_log_impl;
+	dev_info(dev, "sweet adsprpc: ABI 4.14 en /dev/%s\n",
+		 fdev->miscdev.name);
+}
+#endif /* CONFIG_VORTEX_FASTRPC_LEGACY */
+
 static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ctx *cctx,
 				   bool is_secured, const char *domain)
 {
@@ -2536,6 +3325,7 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	rdev->dma_mask = &data->dma_mask;
 	dma_set_mask_and_coherent(rdev, DMA_BIT_MASK(32));
 	INIT_LIST_HEAD(&data->users);
+	INIT_LIST_HEAD(&data->remote_heap_maps);
 	spin_lock_init(&data->lock);
 	idr_init(&data->ctx_idr);
 	data->domain_id = domain_id;
@@ -2546,6 +3336,9 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (err)
 		goto err_deregister_fdev;
 
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	vx_legacy_register(rdev, data, domain);
+#endif
 	return 0;
 
 err_deregister_fdev:
@@ -2592,6 +3385,11 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 
 	if (cctx->secure_fdevice)
 		misc_deregister(&cctx->secure_fdevice->miscdev);
+
+#ifdef CONFIG_VORTEX_FASTRPC_LEGACY
+	if (cctx->vx_legacy_fdevice)
+		misc_deregister(&cctx->vx_legacy_fdevice->miscdev);
+#endif
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);

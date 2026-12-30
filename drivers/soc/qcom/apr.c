@@ -12,6 +12,7 @@
 #include <linux/of_device.h>
 #include <linux/soc/qcom/apr.h>
 #include <linux/soc/qcom/pdr.h>
+#include <linux/soc/qcom/vx_lpass.h>
 #include <linux/rpmsg.h>
 #include <linux/of.h>
 
@@ -37,6 +38,21 @@ struct packet_router {
 	struct work_struct rx_work;
 	struct list_head rx_list;
 };
+
+/* sweet: hay servicios de sonido del ADSP en marcha (vx_lpass.h) */
+static bool vx_lpass_arriba;
+
+bool vx_lpass_vivo(void)
+{
+	return READ_ONCE(vx_lpass_arriba);
+}
+EXPORT_SYMBOL_GPL(vx_lpass_vivo);
+
+static void vx_lpass_poner(struct packet_router *apr, bool vivo)
+{
+	if (apr->dest_domain_id == APR_DOMAIN_ADSP)
+		WRITE_ONCE(vx_lpass_arriba, vivo);
+}
 
 struct apr_rx_buf {
 	struct list_head node;
@@ -475,6 +491,7 @@ static int apr_add_device(struct device *dev, struct device_node *np,
 
 	dev_info(dev, "Adding APR/GPR dev: %s\n", dev_name(&adev->dev));
 
+	vx_lpass_poner(apr, true);
 	ret = device_add(&adev->dev);
 	if (ret) {
 		dev_err(dev, "device_add failed: %d\n", ret);
@@ -595,6 +612,8 @@ static void apr_pd_status(int state, char *svc_path, void *priv)
 		of_register_apr_devices(apr->dev, svc_path);
 		break;
 	case SERVREG_SERVICE_STATE_DOWN:
+		/* antes de retirar a quien toca sus registros */
+		vx_lpass_poner(apr, false);
 		device_for_each_child(apr->dev, svc_path, apr_remove_device);
 		break;
 	}
@@ -667,6 +686,7 @@ static void apr_remove(struct rpmsg_device *rpdev)
 {
 	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
 
+	vx_lpass_poner(apr, false);
 	pdr_handle_release(apr->pdr);
 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
 	destroy_workqueue(apr->rxwq);

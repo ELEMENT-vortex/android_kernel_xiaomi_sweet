@@ -442,4 +442,13 @@ void rproc_add_subdev(struct rproc *rproc, struct rproc_subdev *subdev);
 
 void rproc_remove_subdev(struct rproc *rproc, struct rproc_subdev *subdev);
 
+#if IS_ENABLED(CONFIG_VORTEX_RPROC_SUBSYS_COMPAT)
+struct device *vortex_legacy_soc_child(const char *name);
+#else
+static inline struct device *vortex_legacy_soc_child(const char *name)
+{
+	return ERR_PTR(-ENODEV);
+}
+#endif
+
 #endif /* REMOTEPROC_H */

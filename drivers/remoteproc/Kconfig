@@ -23,6 +23,19 @@ config REMOTEPROC_CDEV
 
 	  It's safe to say N if you don't want to use this interface.
 
+config VORTEX_RPROC_SUBSYS_COMPAT
+	bool "sweet: legacy msm_subsys interface for msm-4.14 vendors"
+	help
+	  Publish /sys/bus/msm_subsys/devices/subsysN and /dev/subsys_<name>
+	  for the adsp, modem and cdsp remote processors.  Opening the
+	  character device boots the processor and closing it drops the vote,
+	  as pm-service from msm-4.14 vendor images expects.  The sysfs
+	  directories reproduce the msm-4.14 paths under
+	  /sys/devices/platform/soc so that vendor SELinux genfscon labels
+	  apply.
+
+	  Say N unless booting a vendor built for msm-4.14.
+
 config IMX_REMOTEPROC
 	tristate "i.MX remoteproc support"
 	depends on ARCH_MXC

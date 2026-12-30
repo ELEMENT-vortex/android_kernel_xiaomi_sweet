@@ -77,6 +77,16 @@ int rproc_init_sysfs(void);
 void rproc_exit_sysfs(void);
 
 #ifdef CONFIG_REMOTEPROC_CDEV
+#if IS_ENABLED(CONFIG_VORTEX_RPROC_SUBSYS_COMPAT)
+void rproc_init_subsys_compat(void);
+void rproc_subsys_compat_add(struct rproc *rproc);
+void rproc_subsys_compat_del(struct rproc *rproc);
+#else
+static inline void rproc_init_subsys_compat(void) { }
+static inline void rproc_subsys_compat_add(struct rproc *rproc) { }
+static inline void rproc_subsys_compat_del(struct rproc *rproc) { }
+#endif
+
 void rproc_init_cdev(void);
 void rproc_exit_cdev(void);
 int rproc_char_device_add(struct rproc *rproc);

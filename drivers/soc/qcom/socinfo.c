@@ -784,6 +784,135 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+/*
+ * sweet: los nodos de /sys/devices/soc0 que daba el 4.14 y el 6.18 no. Los
+ * leen los sensores (eligen su configuración comparando hw_platform con
+ * «SWEET»), el HAL de GPS, thermal-engine y los scripts de Qualcomm.
+ */
+static const struct socinfo *vx_info;
+static size_t vx_info_size;
+
+#define vx_has(field)	(vx_info && offsetofend(struct socinfo, field) <= vx_info_size)
+
+static const char * const vx_hw_platform[] = {
+	[1] = "Surf", [8] = "MTP", [11] = "QRD", [21] = "RCM", [31] = "HDK",
+	[34] = "IDP", [35] = "AQUILA", [39] = "DAVINCI", [42] = "TUCANA",
+	[43] = "PHOENIX", [44] = "TOCO", [45] = "COURBET", [46] = "SWEET",
+};
+
+static const char * const vx_hw_subtype[] = {
+	"Unknown", "charm", "strange", "strange_2a",
+};
+
+static ssize_t hw_platform_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	u32 v = le32_to_cpu(vx_info->hw_plat);
+
+	return sysfs_emit(buf, "%s\n",
+			  v < ARRAY_SIZE(vx_hw_platform) && vx_hw_platform[v] ?
+			  vx_hw_platform[v] : "Unknown");
+}
+static DEVICE_ATTR_RO(hw_platform);
+
+static ssize_t platform_subtype_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	u32 v = le32_to_cpu(vx_info->hw_plat_subtype);
+
+	return sysfs_emit(buf, "%s\n",
+			  v < ARRAY_SIZE(vx_hw_subtype) ? vx_hw_subtype[v] : "Invalid");
+}
+static DEVICE_ATTR_RO(platform_subtype);
+
+#define VX_SOC_U32(name, field)						\
+static ssize_t name##_show(struct device *dev,				\
+			   struct device_attribute *attr, char *buf)	\
+{									\
+	return sysfs_emit(buf, "%u\n", le32_to_cpu(vx_info->field));	\
+}									\
+static DEVICE_ATTR_RO(name)
+
+VX_SOC_U32(platform_subtype_id, hw_plat_subtype);
+VX_SOC_U32(platform_version, plat_ver);
+VX_SOC_U32(raw_version, raw_ver);
+VX_SOC_U32(accessory_chip, accessory_chip);
+VX_SOC_U32(pmic_model, pmic_model);
+VX_SOC_U32(pmic_die_revision, pmic_die_rev);
+VX_SOC_U32(foundry_id, foundry_id);
+VX_SOC_U32(chip_family, chip_family);
+VX_SOC_U32(raw_device_family, raw_device_family);
+VX_SOC_U32(raw_device_number, raw_device_num);
+VX_SOC_U32(nproduct_id, nproduct_id);
+
+static ssize_t vendor_show(struct device *dev,
+			   struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "Qualcomm\n");
+}
+static DEVICE_ATTR_RO(vendor);
+
+static ssize_t build_id_show(struct device *dev,
+			     struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%.*s\n", (int)sizeof(vx_info->build_id),
+			  vx_info->build_id);
+}
+static DEVICE_ATTR_RO(build_id);
+
+static struct attribute *vx_soc_attrs[] = {
+	&dev_attr_vendor.attr,
+	&dev_attr_build_id.attr,
+	&dev_attr_raw_version.attr,
+	&dev_attr_hw_platform.attr,
+	&dev_attr_platform_version.attr,
+	&dev_attr_accessory_chip.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	&dev_attr_pmic_model.attr,
+	&dev_attr_pmic_die_revision.attr,
+	&dev_attr_foundry_id.attr,
+	&dev_attr_chip_family.attr,
+	&dev_attr_raw_device_family.attr,
+	&dev_attr_raw_device_number.attr,
+	&dev_attr_nproduct_id.attr,
+	NULL
+};
+
+/* Solo lo que traiga la versión de la tabla que dejó el gestor de arranque */
+static umode_t vx_soc_visible(struct kobject *kobj, struct attribute *a, int n)
+{
+	if (a == &dev_attr_vendor.attr)
+		return a->mode;
+	if (a == &dev_attr_build_id.attr)
+		return vx_has(build_id) ? a->mode : 0;
+	if (a == &dev_attr_raw_version.attr)
+		return vx_has(raw_ver) ? a->mode : 0;
+	if (a == &dev_attr_hw_platform.attr)
+		return vx_has(hw_plat) ? a->mode : 0;
+	if (a == &dev_attr_platform_version.attr)
+		return vx_has(plat_ver) ? a->mode : 0;
+	if (a == &dev_attr_accessory_chip.attr)
+		return vx_has(accessory_chip) ? a->mode : 0;
+	if (a == &dev_attr_platform_subtype.attr ||
+	    a == &dev_attr_platform_subtype_id.attr)
+		return vx_has(hw_plat_subtype) ? a->mode : 0;
+	if (a == &dev_attr_pmic_model.attr)
+		return vx_has(pmic_model) ? a->mode : 0;
+	if (a == &dev_attr_pmic_die_revision.attr)
+		return vx_has(pmic_die_rev) ? a->mode : 0;
+	if (a == &dev_attr_foundry_id.attr)
+		return vx_has(foundry_id) ? a->mode : 0;
+	if (a == &dev_attr_nproduct_id.attr)
+		return vx_has(nproduct_id) ? a->mode : 0;
+	return vx_has(raw_device_num) ? a->mode : 0;
+}
+
+static const struct attribute_group vx_soc_group = {
+	.attrs = vx_soc_attrs,
+	.is_visible = vx_soc_visible,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -819,6 +948,10 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 		if (!qs->attr.serial_number)
 			return -ENOMEM;
 	}
+
+	vx_info = info;
+	vx_info_size = item_size;
+	qs->attr.custom_attr_group = &vx_soc_group;
 
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))

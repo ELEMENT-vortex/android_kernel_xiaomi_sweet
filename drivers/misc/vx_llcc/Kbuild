@@ -1,0 +1,5 @@
+# sweet EXPERIMENTO: llcc-qcom como módulo externo sin cambiar el .config del
+# kernel (CONFIG_QCOM_LLCC no está activado). Se fuerza IS_ENABLED() para que
+# llcc-qcom.h exponga las declaraciones reales y no los stubs.
+ccflags-y += -DCONFIG_QCOM_LLCC_MODULE=1
+obj-m += vx_llcc.o

@@ -295,6 +295,29 @@ config QCOM_PBS
 	  This module provides the APIs to the client drivers that wants to send the
 	  PBS trigger event to the PBS RAM.
 
+config VORTEX_QUP_TZ
+	tristate "sweet: mantener activo un SE QUPv3 de TrustZone"
+	depends on OF && INTERCONNECT && COMMON_CLK
+	help
+	  Mantiene encendidos los relojes y la interconexión de un SE QUPv3
+	  que usa TrustZone (SPI del lector de huellas de sweet).
+
+config VORTEX_PANEL_EVENT
+	bool "sweet: avisos de encendido y apagado de la pantalla"
+	help
+	  Lista de avisos que msm_drm (módulo) reparte al encender y apagar
+	  la pantalla principal. La usa el driver táctil para dormir el chip
+	  con la pantalla y no en cada suspensión del sistema.
+
+config VORTEX_SLEEPSTATE
+	tristate "sweet: estado de sueño del APSS para el SEE del ADSP"
+	depends on QCOM_SMP2P && OF
+	default y
+	help
+	  Port de smp2p_sleepstate de msm-4.14: indica al SEE (sensores del
+	  ADSP) por la entrada SMP2P «sleepstate» si el procesador está
+	  despierto o suspendido.
+
 endmenu
 
 config QCOM_UBWC_CONFIG

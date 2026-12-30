@@ -24,6 +24,7 @@
 
 #define AES_256_XTS_KEY_SIZE			64   /* for raw keys only */
 #define QCOM_ICE_HWKM_WRAPPED_KEY_SIZE		100  /* assuming HWKM v2 */
+#define QCOM_ICE_LEGACY_SHORT_KEY_MAX_SIZE	64
 
 /* QCOM ICE registers */
 
@@ -91,6 +92,12 @@ module_param_named(use_wrapped_keys, qcom_ice_use_wrapped_keys, bool, 0660);
 MODULE_PARM_DESC(use_wrapped_keys,
 		 "Support wrapped keys instead of raw keys, if available on the platform");
 
+static bool qcom_ice_use_legacy_wrapped_keys;
+module_param_named(legacy_wrapped_keys, qcom_ice_use_legacy_wrapped_keys,
+		   bool, 0400);
+MODULE_PARM_DESC(legacy_wrapped_keys,
+		 "Enable experimental wrappedkey_v0 on Xiaomi Sweet only");
+
 struct qcom_ice {
 	struct device *dev;
 	void __iomem *base;
@@ -98,11 +105,26 @@ struct qcom_ice {
 	struct clk *core_clk;
 	struct clk *iface_clk;
 	bool use_hwkm;
+	bool use_legacy_wrapped_keys;
 	bool hwkm_init_complete;
 };
 
 static DEFINE_XARRAY(ice_handles);
 static DEFINE_MUTEX(ice_mutex);
+
+static bool qcom_ice_legacy_wrapped_requested(struct device *dev)
+{
+	return qcom_ice_use_legacy_wrapped_keys &&
+	       of_machine_is_compatible("xiaomi,sweet") &&
+	       of_device_is_compatible(dev->of_node,
+				       "qcom,sm7150-inline-crypto-engine");
+}
+
+static bool qcom_ice_legacy_key_size_valid(size_t size)
+{
+	return size > BLK_CRYPTO_SW_SECRET_SIZE &&
+	       size <= BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE;
+}
 
 static bool qcom_ice_check_supported(struct qcom_ice *ice)
 {
@@ -129,6 +151,11 @@ static bool qcom_ice_check_supported(struct qcom_ice *ice)
 		      QCOM_ICE_FORCE_HW_KEY1_SETTING_MASK)) {
 		dev_warn(dev, "Fuses are blown; ICE is unusable!\n");
 		return false;
+	}
+
+	if (ice->use_legacy_wrapped_keys) {
+		dev_info(dev, "Using SM7150 TrustZone wrappedkey_v0 mode\n");
+		return true;
 	}
 
 	/*
@@ -307,6 +334,17 @@ int qcom_ice_suspend(struct qcom_ice *ice)
 }
 EXPORT_SYMBOL_GPL(qcom_ice_suspend);
 
+/*
+ * sweet: el reloj del ICE sigue al del UFS. En el 4.14 iba en su misma lista
+ * (freq-table-hz) y cada reloj votaba su tensión; aquí se quedaba fijo a 300 MHz, que
+ * piden tensión nominal, mientras el UFS a 50 MHz solo vota la baja.
+ */
+int qcom_ice_scale_clk(struct qcom_ice *ice, unsigned long rate)
+{
+	return clk_set_rate(ice->core_clk, rate);
+}
+EXPORT_SYMBOL_GPL(qcom_ice_scale_clk);
+
 static unsigned int translate_hwkm_slot(struct qcom_ice *ice, unsigned int slot)
 {
 	return slot * 2;
@@ -351,6 +389,38 @@ static int qcom_ice_program_wrapped_key(struct qcom_ice *ice, unsigned int slot,
 	return 0;
 }
 
+static int qcom_ice_program_legacy_wrapped_key(struct qcom_ice *ice,
+					      unsigned int slot,
+					      const struct blk_crypto_key *key)
+{
+	struct device *dev = ice->dev;
+	int err;
+
+	if (!qcom_ice_legacy_key_size_valid(key->size))
+		return -EINVAL;
+
+	err = qcom_ice_wait_bist_status(ice);
+	if (err)
+		return err;
+
+	/*
+	 * The SM7150 downstream driver passes the original slot and the
+	 * opaque Keymaster blob to TrustZone. These keys do not use the HWKM
+	 * slot translation or the non-secure CRYPTOCFG writes.
+	 */
+	err = qcom_scm_ice_set_key(slot, key->bytes, key->size,
+				   QCOM_SCM_ICE_CIPHER_AES_256_XTS,
+				   key->crypto_cfg.data_unit_size / 512);
+	if (err) {
+		dev_err_ratelimited(dev, "Legacy ICE programming failed for slot %u: %d\n",
+				    slot, err);
+		if (qcom_scm_ice_invalidate_key(slot))
+			dev_err_ratelimited(dev, "Legacy ICE slot %u cleanup failed\n",
+					    slot);
+	}
+	return err;
+}
+
 int qcom_ice_program_key(struct qcom_ice *ice, unsigned int slot,
 			 const struct blk_crypto_key *blk_key)
 {
@@ -370,11 +440,15 @@ int qcom_ice_program_key(struct qcom_ice *ice, unsigned int slot,
 		return -EINVAL;
 	}
 
-	if (blk_key->crypto_cfg.key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED)
+	if (blk_key->crypto_cfg.key_type == BLK_CRYPTO_KEY_TYPE_HW_WRAPPED) {
+		if (ice->use_legacy_wrapped_keys)
+			return qcom_ice_program_legacy_wrapped_key(ice, slot,
+								  blk_key);
 		return qcom_ice_program_wrapped_key(ice, slot, blk_key);
+	}
 
-	if (ice->use_hwkm) {
-		dev_err_ratelimited(dev, "Got raw key when using HWKM\n");
+	if (ice->use_hwkm || ice->use_legacy_wrapped_keys) {
+		dev_err_ratelimited(dev, "Got raw key in wrapped-key mode\n");
 		return -EINVAL;
 	}
 
@@ -416,7 +490,7 @@ EXPORT_SYMBOL_GPL(qcom_ice_evict_key);
  */
 enum blk_crypto_key_type qcom_ice_get_supported_key_type(struct qcom_ice *ice)
 {
-	if (ice->use_hwkm)
+	if (ice->use_hwkm || ice->use_legacy_wrapped_keys)
 		return BLK_CRYPTO_KEY_TYPE_HW_WRAPPED;
 	return BLK_CRYPTO_KEY_TYPE_RAW;
 }
@@ -439,9 +513,24 @@ int qcom_ice_derive_sw_secret(struct qcom_ice *ice,
 			      const u8 *eph_key, size_t eph_key_size,
 			      u8 sw_secret[BLK_CRYPTO_SW_SECRET_SIZE])
 {
-	int err = qcom_scm_derive_sw_secret(eph_key, eph_key_size,
-					    sw_secret,
-					    BLK_CRYPTO_SW_SECRET_SIZE);
+	int err;
+
+	if (ice->use_legacy_wrapped_keys) {
+		if (!qcom_ice_legacy_key_size_valid(eph_key_size))
+			return -EBADMSG;
+		/*
+		 * The short Android v0 format carries the software KDF
+		 * secret in its prefix. The full blob is still passed to
+		 * TrustZone when programming the contents encryption key.
+		 */
+		if (eph_key_size <= QCOM_ICE_LEGACY_SHORT_KEY_MAX_SIZE) {
+			memcpy(sw_secret, eph_key, BLK_CRYPTO_SW_SECRET_SIZE);
+			return 0;
+		}
+	}
+
+	err = qcom_scm_derive_sw_secret(eph_key, eph_key_size, sw_secret,
+					BLK_CRYPTO_SW_SECRET_SIZE);
 	if (err == -EIO || err == -EINVAL)
 		err = -EBADMSG; /* probably invalid key */
 	return err;
@@ -461,6 +550,9 @@ int qcom_ice_generate_key(struct qcom_ice *ice,
 			  u8 lt_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE])
 {
 	int err;
+
+	if (ice->use_legacy_wrapped_keys)
+		return -EOPNOTSUPP;
 
 	err = qcom_scm_generate_ice_key(lt_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
 	if (err)
@@ -487,6 +579,9 @@ int qcom_ice_prepare_key(struct qcom_ice *ice,
 			 u8 eph_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE])
 {
 	int err;
+
+	if (ice->use_legacy_wrapped_keys)
+		return -EOPNOTSUPP;
 
 	err = qcom_scm_prepare_ice_key(lt_key, lt_key_size,
 				       eph_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
@@ -516,6 +611,9 @@ int qcom_ice_import_key(struct qcom_ice *ice,
 {
 	int err;
 
+	if (ice->use_legacy_wrapped_keys)
+		return -EOPNOTSUPP;
+
 	err = qcom_scm_import_ice_key(raw_key, raw_key_size,
 				      lt_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
 	if (err)
@@ -528,12 +626,22 @@ EXPORT_SYMBOL_GPL(qcom_ice_import_key);
 static struct qcom_ice *qcom_ice_create(struct device *dev,
 					void __iomem *base)
 {
+	bool legacy = qcom_ice_legacy_wrapped_requested(dev);
 	struct qcom_ice *engine;
 
 	if (!qcom_scm_is_available())
 		return ERR_PTR(-EPROBE_DEFER);
 
-	if (!qcom_scm_ice_available()) {
+	if (legacy) {
+		if (qcom_ice_use_wrapped_keys) {
+			dev_err(dev, "Conflicting modern and legacy wrapped-key modes\n");
+			return ERR_PTR(-EINVAL);
+		}
+		if (!qcom_scm_has_legacy_wrapped_key_support()) {
+			dev_err(dev, "Missing TrustZone services for wrappedkey_v0\n");
+			return ERR_PTR(-EKEYREJECTED);
+		}
+	} else if (!qcom_scm_ice_available()) {
 		dev_warn(dev, "ICE SCM interface not found\n");
 		return NULL;
 	}
@@ -544,6 +652,7 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 
 	engine->dev = dev;
 	engine->base = base;
+	engine->use_legacy_wrapped_keys = legacy;
 
 	/*
 	 * Legacy DT binding uses different clk names for each consumer,
@@ -567,7 +676,7 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 		return ERR_CAST(engine->iface_clk);
 
 	if (!qcom_ice_check_supported(engine))
-		return ERR_PTR(-EOPNOTSUPP);
+		return ERR_PTR(legacy ? -EKEYREJECTED : -EOPNOTSUPP);
 
 	dev_dbg(dev, "Registered Qualcomm Inline Crypto Engine\n");
 

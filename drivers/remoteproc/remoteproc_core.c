@@ -2347,6 +2347,8 @@ int rproc_add(struct rproc *rproc)
 	list_add_rcu(&rproc->node, &rproc_list);
 	mutex_unlock(&rproc_list_mutex);
 
+	rproc_subsys_compat_add(rproc);
+
 	return 0;
 
 rproc_remove_dev:
@@ -2607,6 +2609,8 @@ int rproc_del(struct rproc *rproc)
 	if (!rproc)
 		return -EINVAL;
 
+	rproc_subsys_compat_del(rproc);
+
 	__rproc_shutdown(rproc, true);
 
 	mutex_lock(&rproc->lock);
@@ -2794,6 +2798,7 @@ static int __init remoteproc_init(void)
 	rproc_init_sysfs();
 	rproc_init_debugfs();
 	rproc_init_cdev();
+	rproc_init_subsys_compat();
 	rproc_init_panic();
 
 	return 0;
