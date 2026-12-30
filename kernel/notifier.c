@@ -5,6 +5,7 @@
 #include <linux/notifier.h>
 #include <linux/rcupdate.h>
 #include <linux/vmalloc.h>
+#include <linux/vx_wdog.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/notifier.h>
@@ -82,6 +83,8 @@ static int notifier_call_chain(struct notifier_block **nl,
 		}
 #endif
 		trace_notifier_run((void *)nb->notifier_call);
+		if (unlikely(vx_wdog_limite))
+			vx_wdog_encargo((void *)nb->notifier_call);
 		ret = nb->notifier_call(nb, val, v);
 
 		if (nr_calls)

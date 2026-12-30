@@ -660,9 +660,26 @@ static int pm8xxx_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc_dd->rtc);
 }
 
+/*
+ * sweet: alarma con el teléfono apagado, como qpnp-rtc del 4.14. Con 1 la
+ * alarma programada se respeta al apagar y el PMIC enciende el teléfono a su
+ * hora; con 0 se anula, para que no se encienda solo. La ROM escribe el valor en
+ * /sys/module/qpnp_rtc/parameters/poweron_alarm al arrancar.
+ */
+static bool poweron_alarm;
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "qpnp_rtc."
+module_param(poweron_alarm, bool, 0644);
+MODULE_PARM_DESC(poweron_alarm, "Encender el teléfono apagado con la alarma");
+
 static void pm8xxx_shutdown(struct platform_device *pdev)
 {
 	struct pm8xxx_rtc *rtc_dd = platform_get_drvdata(pdev);
+
+	if (!poweron_alarm &&
+	    regmap_update_bits(rtc_dd->regmap, rtc_dd->regs->alarm_ctrl,
+			       rtc_dd->regs->alarm_en, 0))
+		dev_err(rtc_dd->dev, "sweet: no se pudo anular la alarma\n");
 
 	if (rtc_dd->offset_dirty) {
 		if (rtc_dd->nvmem_cell)

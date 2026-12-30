@@ -1062,10 +1062,32 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	struct tty_port *tport = &uport->state->port;
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	if (uport->suspended)
-		return IRQ_NONE;
-
 	uart_port_lock(uport);
+
+	if (uport->suspended) {
+		/*
+		 * sweet: uart_suspend_port() marca el puerto como suspendido
+		 * antes de parar TX/RX y de shutdown() (disable_irq). La
+		 * cancelación de los comandos/DMA en ese hueco levanta la IRQ
+		 * (por nivel); devolver IRQ_NONE sin limpiar la dejaba alta en
+		 * bucle hasta «nobody cared» y el kernel la desactivaba: el
+		 * Bluetooth (ttyHS0) se quedaba mudo tras una suspensión y su
+		 * HAL retenía el wakelock en bucle de reinicios.
+		 * Con el lock del puerto: stop_rx_dma()/cancel_tx() sondean
+		 * estos bits con él tomado; limpiarlos desde otra CPU les
+		 * agotaba el tiempo.
+		 */
+		writel(readl(uport->membase + SE_GENI_M_IRQ_STATUS),
+		       uport->membase + SE_GENI_M_IRQ_CLEAR);
+		writel(readl(uport->membase + SE_GENI_S_IRQ_STATUS),
+		       uport->membase + SE_GENI_S_IRQ_CLEAR);
+		writel(readl(uport->membase + SE_DMA_TX_IRQ_STAT),
+		       uport->membase + SE_DMA_TX_IRQ_CLR);
+		writel(readl(uport->membase + SE_DMA_RX_IRQ_STAT),
+		       uport->membase + SE_DMA_RX_IRQ_CLR);
+		uart_port_unlock(uport);
+		return IRQ_HANDLED;
+	}
 
 	m_irq_status = readl(uport->membase + SE_GENI_M_IRQ_STATUS);
 	s_irq_status = readl(uport->membase + SE_GENI_S_IRQ_STATUS);

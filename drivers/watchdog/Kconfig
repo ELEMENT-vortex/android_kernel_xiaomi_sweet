@@ -881,6 +881,13 @@ config TEGRA_WATCHDOG
 	  To compile this driver as a module, choose M here: the
 	  module will be called tegra_wdt.
 
+config VORTEX_WDOG
+	bool "sweet: guardián de bloqueos del sweet"
+	depends on ARCH_QCOM && ARM64 && SMP && HAS_IOMEM && CPU_FREQ
+	help
+	  Port del msm_watchdog_v2 del 4.14: comprueba que todos los núcleos
+	  contestan y reinicia el teléfono si se queda bloqueado.
+
 config QCOM_WDT
 	tristate "QCOM watchdog"
 	depends on HAS_IOMEM

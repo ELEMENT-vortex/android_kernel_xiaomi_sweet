@@ -26,6 +26,7 @@
 #include <linux/sched/debug.h>
 #include <linux/jump_label.h>
 #include <linux/string_choices.h>
+#include <linux/vx_wdog.h>
 
 #include <trace/events/ipi.h>
 #define CREATE_TRACE_POINTS
@@ -412,6 +413,29 @@ void __smp_call_single_queue(int cpu, struct llist_node *node)
 	if (llist_add(node, &per_cpu(call_single_queue, cpu)))
 		send_call_function_single_ipi(cpu);
 }
+
+#ifdef CONFIG_VORTEX_WDOG
+/*
+ * sweet: las tareas que otros mandaron despertar en un núcleo colgado siguen en su
+ * lista de avisos. Se despiertan en otro; lo demás se deja ahí, por si vuelve.
+ */
+int vx_smp_rescata(int cpu)
+{
+	call_single_data_t *csd, *sig;
+	struct llist_node *lista;
+	int n = 0;
+
+	lista = llist_reverse_order(llist_del_all(&per_cpu(call_single_queue, cpu)));
+	llist_for_each_entry_safe(csd, sig, lista, node.llist) {
+		if (CSD_TYPE(csd) == CSD_TYPE_TTWU &&
+		    vx_sched_despierta(container_of(&csd->node, struct task_struct, wake_entry)))
+			n++;
+		else
+			__smp_call_single_queue(cpu, &csd->node.llist);
+	}
+	return n;
+}
+#endif
 
 /*
  * Insert a previously allocated call_single_data_t element

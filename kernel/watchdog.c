@@ -25,6 +25,7 @@
 #include <linux/stop_machine.h>
 #include <linux/sysctl.h>
 #include <linux/tick.h>
+#include <linux/vx_wdog.h>
 
 #include <linux/sched/clock.h>
 #include <linux/sched/debug.h>
@@ -233,7 +234,8 @@ void watchdog_hardlockup_check(unsigned int cpu, struct pt_regs *regs)
 			printk_cpu_sync_put_irqrestore(flags);
 		} else {
 			printk_cpu_sync_put_irqrestore(flags);
-			trigger_single_cpu_backtrace(cpu);
+			if (!vx_wdog_colgado(cpu))
+				trigger_single_cpu_backtrace(cpu);
 		}
 
 		if (sysctl_hardlockup_all_cpu_backtrace) {
@@ -760,6 +762,8 @@ static enum hrtimer_restart watchdog_timer_fn(struct hrtimer *hrtimer)
 	if (panic_in_progress())
 		return HRTIMER_NORESTART;
 
+	/* sweet: antes que el detector, que puede parar aquí a este núcleo */
+	vx_wdog_vecino();
 	watchdog_hardlockup_kick();
 
 	/* kick the softlockup detector */

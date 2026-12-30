@@ -20,6 +20,7 @@
 #include <linux/hardirq.h>
 #include <linux/mutex.h>
 #include <linux/prefetch.h>
+#include <linux/vx_wdog.h>
 #include <asm/byteorder.h>
 #include <asm/qspinlock.h>
 #include <trace/events/lock.h>
@@ -94,6 +95,31 @@ static __always_inline u32  __pv_wait_head_or_lock(struct qspinlock *lock,
 						   { return 0; }
 
 #define pv_enabled()		false
+
+#ifdef CONFIG_VORTEX_WDOG
+/*
+ * sweet: smp_cond_load_acquire(), pero quien espera de más mira qué pasa con los otros
+ * núcleos. Con las interrupciones cerradas no tiene tic, y si el que tiene el cerrojo se
+ * ha colgado puede que no quede nadie más. Cada vuelta dura 100 us como mucho (WFE).
+ */
+#define vx_cond_load_acquire(ptr, cond_expr) ({				\
+	typeof(ptr) __PTR = (ptr);					\
+	__unqual_scalar_typeof(*ptr) VAL;				\
+	unsigned int __vueltas = 0;					\
+	u64 __desde = 0;						\
+	for (;;) {							\
+		VAL = smp_load_acquire(__PTR);				\
+		if (cond_expr)						\
+			break;						\
+		__cmpwait_relaxed(__PTR, VAL);				\
+		if (unlikely(!(++__vueltas % 1024)))			\
+			vx_wdog_espera(&__desde);			\
+	}								\
+	(typeof(*ptr))VAL;						\
+})
+#else
+#define vx_cond_load_acquire	smp_cond_load_acquire
+#endif
 
 #define pv_init_node		__pv_init_node
 #define pv_wait_node		__pv_wait_node
@@ -194,7 +220,7 @@ void __lockfunc queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
 	 * barriers.
 	 */
 	if (val & _Q_LOCKED_MASK)
-		smp_cond_load_acquire(&lock->locked, !VAL);
+		vx_cond_load_acquire(&lock->locked, !VAL);
 
 	/*
 	 * take ownership and clear the pending bit.
@@ -325,7 +351,7 @@ pv_queue:
 	if ((val = pv_wait_head_or_lock(lock, node)))
 		goto locked;
 
-	val = atomic_cond_read_acquire(&lock->val, !(VAL & _Q_LOCKED_PENDING_MASK));
+	val = vx_cond_load_acquire(&lock->val.counter, !(VAL & _Q_LOCKED_PENDING_MASK));
 
 locked:
 	/*

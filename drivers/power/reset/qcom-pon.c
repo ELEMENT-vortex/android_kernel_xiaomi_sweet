@@ -25,6 +25,7 @@ struct qcom_pon {
 	u32 baseaddr;
 	struct reboot_mode_driver reboot_mode;
 	long reason_shift;
+	struct notifier_block vx_nb;
 };
 
 static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
@@ -42,6 +43,24 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 		dev_err(pon->dev, "update reboot mode bits failed\n");
 
 	return ret;
+}
+
+/*
+ * sweet: el 6.18 solo escribe el motivo cuando el comando coincide con un
+ * modo (bootloader/recovery); en un reinicio normal ("reboot,shell", "userrequested"...)
+ * no lo toca y el motivo de un "reboot bootloader" anterior queda en
+ * SOFT_RB_SPARE: el ABL vuelve a entrar en fastboot. El 4.14 lo sobrescribía
+ * siempre. Este notificador va antes que el de reboot-mode y lo pone a 0;
+ * reboot-mode escribe después el modo pedido, si lo hay.
+ */
+static int qcom_pon_vx_limpia(struct notifier_block *nb, unsigned long m, void *cmd)
+{
+	struct qcom_pon *pon = container_of(nb, struct qcom_pon, vx_nb);
+
+	if (pon->reason_shift != NO_REASON_SHIFT)
+		regmap_update_bits(pon->regmap, pon->baseaddr + PON_SOFT_RB_SPARE,
+				   GENMASK(7, pon->reason_shift), 0);
+	return NOTIFY_DONE;
 }
 
 static int qcom_pon_probe(struct platform_device *pdev)
@@ -77,6 +96,16 @@ static int qcom_pon_probe(struct platform_device *pdev)
 		if (error) {
 			dev_err(&pdev->dev, "can't register reboot mode\n");
 			return error;
+		}
+		{
+			unsigned int v = 0;
+
+			regmap_read(pon->regmap, pon->baseaddr + PON_SOFT_RB_SPARE, &v);
+			qcom_pon_reboot_mode_write(&pon->reboot_mode, 0);
+			dev_info(&pdev->dev, "sweet: motivo de reinicio anterior 0x%02x, borrado\n", v);
+			pon->vx_nb.notifier_call = qcom_pon_vx_limpia;
+			pon->vx_nb.priority = 1;
+			devm_register_reboot_notifier(&pdev->dev, &pon->vx_nb);
 		}
 	}
 

@@ -423,4 +423,11 @@ source "fs/unicode/Kconfig"
 config IO_WQ
 	bool
 
+config VORTEX_REBOOT_SYNC
+	bool "Flush block filesystems on reboot"
+	help
+	  When reboot(2) starts, flush the writable filesystems that live on a
+	  block device, with a time limit, in case the sync() of init is stuck
+	  on FUSE.
+
 endmenu

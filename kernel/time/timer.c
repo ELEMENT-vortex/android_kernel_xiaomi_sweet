@@ -45,6 +45,7 @@
 #include <linux/random.h>
 #include <linux/sysctl.h>
 #include <linux/bitmap.h>
+#include <linux/vx_wdog.h>
 
 #include <linux/uaccess.h>
 #include <asm/unistd.h>
@@ -2483,6 +2484,7 @@ void update_process_times(int user_tick)
 	sched_tick();
 	if (IS_ENABLED(CONFIG_POSIX_TIMERS))
 		run_posix_cpu_timers();
+	vx_wdog_tic();
 }
 
 #ifdef CONFIG_HOTPLUG_CPU

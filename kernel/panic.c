@@ -37,6 +37,7 @@
 #include <linux/context_tracking.h>
 #include <linux/seq_buf.h>
 #include <linux/sys_info.h>
+#include <linux/vx_wdog.h>
 #include <trace/events/error_report.h>
 #include <asm/sections.h>
 
@@ -516,16 +517,21 @@ void vpanic(const char *fmt, va_list args)
 	if (!_crash_kexec_post_notifiers)
 		__crash_kexec(NULL);
 
+	/* sweet: que el motivo llegue al disco mientras quede quien lo escriba */
+	vx_wdog_panico_guarda();
+
 	panic_other_cpus_shutdown(_crash_kexec_post_notifiers);
 
 	printk_legacy_allow_panic_sync();
 
+	vx_wdog_paso(VX_P_AVISOS);
 	/*
 	 * Run any panic handlers, including those that might need to
 	 * add information to the kmsg dump output.
 	 */
 	atomic_notifier_call_chain(&panic_notifier_list, 0, buf);
 
+	vx_wdog_paso(VX_P_VOLCADO);
 	sys_info(panic_print);
 
 	kmsg_dump_desc(KMSG_DUMP_PANIC, buf);
@@ -567,6 +573,7 @@ void vpanic(const char *fmt, va_list args)
 		 * Delay timeout seconds before rebooting the machine.
 		 * We can't use the "normal" timers since we just panicked.
 		 */
+		vx_wdog_paso(VX_P_ESPERA);
 		pr_emerg("Rebooting in %d seconds..\n", panic_timeout);
 
 		for (i = 0; i < panic_timeout * 1000; i += PANIC_TIMER_STEP) {
@@ -586,6 +593,7 @@ void vpanic(const char *fmt, va_list args)
 		 */
 		if (panic_reboot_mode != REBOOT_UNDEFINED)
 			reboot_mode = panic_reboot_mode;
+		vx_wdog_paso(VX_P_REINICIO);
 		emergency_restart();
 	}
 #ifdef __sparc__
