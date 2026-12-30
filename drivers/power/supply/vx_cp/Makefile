@@ -1,0 +1,1 @@
+obj-$(CONFIG_VORTEX_LN8000) += vx_ln8000.o

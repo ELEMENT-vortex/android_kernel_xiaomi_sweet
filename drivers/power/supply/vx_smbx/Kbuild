@@ -1,0 +1,2 @@
+# Integrado en el kernel con CONFIG_VORTEX_SMBX=y; como módulo externo: M=... CONFIG_VORTEX_SMBX=m
+obj-$(CONFIG_VORTEX_SMBX) += vx_smbx.o
