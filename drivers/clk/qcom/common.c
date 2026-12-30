@@ -12,6 +12,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset-controller.h>
 #include <linux/of.h>
+#include <linux/pm_domain.h>
 
 #include "common.h"
 #include "clk-alpha-pll.h"
@@ -445,6 +446,25 @@ int qcom_cc_probe(struct platform_device *pdev, const struct qcom_cc_desc *desc)
 	return qcom_cc_really_probe(&pdev->dev, desc, regmap);
 }
 EXPORT_SYMBOL_GPL(qcom_cc_probe);
+
+/*
+ * sweet: sync_state común para los controladores de relojes que también
+ * registran GDSC. Al registrar los GDSC, of_genpd_add_provider_onecell()
+ * pone genpd_sync_state como sync_state del driver; con eso
+ * dev_has_sync_state() es cierto y clk_core_hold_state() retiene (need_sync)
+ * todo reloj encendido por el bootloader, pero solo clk_sync_state() los
+ * suelta y nadie lo llamaba. En el sweet quedaban preparados para siempre
+ * UFS, USB, SD, PCIe, sdcc1_ice, la pantalla... colgando de bi_tcxo: el XO
+ * no se apagaba nunca en reposo (aosd/cxsd = 0). Con un sync_state propio
+ * genpd ya no lo sustituye (dev_set_drv_sync_state da -EBUSY), así que aquí
+ * se hacen las dos cosas.
+ */
+void qcom_cc_sync_state(struct device *dev)
+{
+	clk_sync_state(dev);
+	of_genpd_sync_state(dev->of_node);
+}
+EXPORT_SYMBOL_GPL(qcom_cc_sync_state);
 
 int qcom_cc_probe_by_index(struct platform_device *pdev, int index,
 			   const struct qcom_cc_desc *desc)

@@ -95,6 +95,16 @@ static const struct freq_tbl ftbl_videocc_iris_clk_src[] = {
 	{ }
 };
 
+/*
+ * sweet: msm-4.14 (videocc-sdmmagpie) lee el fusible IRIS_DISABLE_MULTIPIPE
+ * (bit 10 en 0x786018). En las piezas con una sola tubería de vídeo (el
+ * sweet) el núcleo solo admite 200 MHz, con PLL0 a 400 MHz.
+ */
+static const struct freq_tbl ftbl_videocc_iris_multipipe_clk_src[] = {
+	F(200000000, P_VIDEOCC_PLL0_OUT_MAIN, 2, 0, 0),
+	{ }
+};
+
 static struct clk_rcg2 videocc_iris_clk_src = {
 	.cmd_rcgr = 0x7f0,
 	.mnd_width = 0,
@@ -258,8 +268,17 @@ static struct gdsc venus_gdsc = {
 	.pd = {
 		.name = "venus_gdsc",
 	},
-	.cxcs = (unsigned int []){ 0x850, 0x9cc },
-	.cxc_count = 2,
+	/*
+	 * sweet: tiempos de espera de fábrica (2/2/6), como msm-4.14. La
+	 * memoria de los núcleos se conserva mientras están encendidos: en
+	 * msm-4.14 lo hacía msm_vidc con clk_set_flags(CLKFLAG_RETAIN_*) en
+	 * los siete relojes de su lista.
+	 */
+	.cxcs = (unsigned int []){ 0x850, 0x9cc, 0xa6c },
+	.cxc_count = 3,
+	.en_rest_wait_val = 0x2,
+	.en_few_wait_val = 0x2,
+	.clk_dis_wait_val = 0x6,
 	.pwrsts = PWRSTS_OFF_ON,
 	.flags = POLL_CFG_GDSCR,
 };
@@ -269,8 +288,17 @@ static struct gdsc vcodec0_gdsc = {
 	.pd = {
 		.name = "vcodec0_gdsc",
 	},
+	/*
+	 * sweet: tiempos de espera de fábrica (2/2/6), como msm-4.14. La
+	 * memoria de los núcleos se conserva mientras están encendidos: en
+	 * msm-4.14 lo hacía msm_vidc con clk_set_flags(CLKFLAG_RETAIN_*) en
+	 * los siete relojes de su lista.
+	 */
 	.cxcs = (unsigned int []){ 0x890, 0x9ec },
 	.cxc_count = 2,
+	.en_rest_wait_val = 0x2,
+	.en_few_wait_val = 0x2,
+	.clk_dis_wait_val = 0x6,
 	.flags = HW_CTRL_TRIGGER | POLL_CFG_GDSCR,
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -280,8 +308,17 @@ static struct gdsc vcodec1_gdsc = {
 	.pd = {
 		.name = "vcodec1_gdsc",
 	},
+	/*
+	 * sweet: tiempos de espera de fábrica (2/2/6), como msm-4.14. La
+	 * memoria de los núcleos se conserva mientras están encendidos: en
+	 * msm-4.14 lo hacía msm_vidc con clk_set_flags(CLKFLAG_RETAIN_*) en
+	 * los siete relojes de su lista.
+	 */
 	.cxcs = (unsigned int []){ 0x8d0, 0xa0c },
 	.cxc_count = 2,
+	.en_rest_wait_val = 0x2,
+	.en_few_wait_val = 0x2,
+	.clk_dis_wait_val = 0x6,
 	.flags = HW_CTRL_TRIGGER | POLL_CFG_GDSCR,
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -328,6 +365,25 @@ static const struct of_device_id videocc_sm7150_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, videocc_sm7150_match_table);
 
+#define VX_IRIS_DISABLE_MULTIPIPE	10
+
+static void videocc_sm7150_multipipe_fixup(struct platform_device *pdev)
+{
+	void __iomem *base;
+
+	/* segunda región reg opcional: la palabra de fusible */
+	if (!platform_get_resource(pdev, IORESOURCE_MEM, 1))
+		return;
+	base = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(base))
+		return;
+	if (!((readl_relaxed(base) >> VX_IRIS_DISABLE_MULTIPIPE) & 1))
+		return;
+	videocc_pll0_config.l = 0x14;
+	videocc_iris_clk_src.freq_tbl = ftbl_videocc_iris_multipipe_clk_src;
+	dev_info(&pdev->dev, "sweet: vídeo de una sola tubería (fusible): núcleo a 200 MHz\n");
+}
+
 static int videocc_sm7150_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
@@ -335,6 +391,8 @@ static int videocc_sm7150_probe(struct platform_device *pdev)
 	regmap = qcom_cc_map(pdev, &videocc_sm7150_desc);
 	if (IS_ERR(regmap))
 		return PTR_ERR(regmap);
+
+	videocc_sm7150_multipipe_fixup(pdev);
 
 	clk_fabia_pll_configure(&videocc_pll0, regmap, &videocc_pll0_config);
 
@@ -347,6 +405,7 @@ static int videocc_sm7150_probe(struct platform_device *pdev)
 static struct platform_driver videocc_sm7150_driver = {
 	.probe = videocc_sm7150_probe,
 	.driver = {
+		.sync_state = qcom_cc_sync_state, /* sweet: ver common.c */
 		.name = "videocc-sm7150",
 		.of_match_table = videocc_sm7150_match_table,
 	},

@@ -139,6 +139,10 @@ struct qcom_icc_bcm {
 	u32 enable_mask;
 	bool dirty;
 	bool keepalive;
+	/* sweet: último voto enviado, para no repetirlo */
+	bool vx_sent;
+	u64 vx_x[QCOM_ICC_NUM_BUCKETS];
+	u64 vx_y[QCOM_ICC_NUM_BUCKETS];
 	struct bcm_db aux_data;
 	struct list_head list;
 	struct list_head ws_list;

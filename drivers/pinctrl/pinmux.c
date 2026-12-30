@@ -548,8 +548,15 @@ void pinmux_disable_setting(const struct pinctrl_setting *setting)
 				 pins[i]);
 			continue;
 		}
-		scoped_guard(mutex, &desc->mux_lock)
+		/*
+		 * sweet: con la línea pedida por dos dispositivos, pin_free() solo
+		 * baja la cuenta y dejaba aquí este ajuste, que se va a liberar.
+		 */
+		scoped_guard(mutex, &desc->mux_lock) {
 			is_equal = (desc->mux_setting == &(setting->data.mux));
+			if (is_equal)
+				desc->mux_setting = NULL;
+		}
 
 		if (is_equal) {
 			pin_free(pctldev, pins[i], NULL);

@@ -34,6 +34,7 @@
 #include <linux/kexec.h>
 #include <linux/kgdb.h>
 #include <linux/kvm_host.h>
+#include <linux/vx_wdog.h>
 #include <linux/nmi.h>
 
 #include <asm/alternative.h>
@@ -887,6 +888,8 @@ static void __noreturn local_cpu_stop(unsigned int cpu)
 
 	local_daif_mask();
 	sdei_mask_local_cpu();
+	/* sweet: en un pánico, vigila que el que queda llegue a reiniciar */
+	vx_wdog_aparcado();
 	cpu_park_loop();
 }
 

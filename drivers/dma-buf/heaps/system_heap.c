@@ -12,6 +12,7 @@
 
 #include <linux/dma-buf.h>
 #include <linux/dma-direct.h>
+#include <linux/dma-map-ops.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-heap.h>
 #include <linux/err.h>
@@ -245,6 +246,85 @@ static int system_heap_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 	return 0;
 }
 
+/*
+ * sweet: limpiar solo un trozo del búfer, como ion_dma_buf_{begin,end}_cpu_access_partial()
+ * del 4.14. Sin estas dos funciones dma_buf_*_cpu_access_partial() devuelve 0 sin
+ * hacer nada, y el decodificador (que mapea con DMA_ATTR_SKIP_CPU_SYNC y limpia
+ * después el trozo usado) leía de la RAM datos que seguían en la caché de la CPU.
+ *
+ * Por dirección física y una sola vez: la caché es la misma para todos los que lo tengan.
+ * Pedírselo a la API de DMA con un trozo suelto valía con IOMMU, pero sin ella (la
+ * gráfica lleva la suya) usa la dirección DMA del trozo, que no la tiene: pánico el
+ * 27/12 al enseñar en pantalla un vídeo decodificado.
+ */
+static void system_heap_sync_range(struct sg_table *table, unsigned int offset,
+				   unsigned int len, enum dma_data_direction dir, bool for_cpu)
+{
+	struct scatterlist *sg;
+	int i;
+
+	for_each_sgtable_sg(table, sg, i) {
+		unsigned int n;
+
+		if (!len)
+			break;
+		if (offset >= sg->length) {
+			offset -= sg->length;
+			continue;
+		}
+		n = min(len, sg->length - offset);
+		if (for_cpu)
+			arch_sync_dma_for_cpu(sg_phys(sg) + offset, n, dir);
+		else
+			arch_sync_dma_for_device(sg_phys(sg) + offset, n, dir);
+		len -= n;
+		offset = 0;
+	}
+	arch_sync_dma_flush();
+	if (for_cpu)
+		arch_sync_dma_for_cpu_all();
+}
+
+static int system_heap_partial(struct dma_buf *dmabuf, enum dma_data_direction dir,
+			       unsigned int offset, unsigned int len, bool for_cpu)
+{
+	struct system_heap_buffer *buffer = dmabuf->priv;
+	struct dma_heap_attachment *a;
+	bool limpiar = false;
+
+	if (buffer->uncached)
+		return 0;
+	mutex_lock(&buffer->lock);
+	list_for_each_entry(a, &buffer->attachments, list) {
+		if (!a->mapped)
+			continue;
+		if (!sg_dma_is_swiotlb(a->table.sgl))
+			limpiar |= !dev_is_dma_coherent(a->dev);
+		else if (for_cpu)
+			dma_sync_sgtable_for_cpu(a->dev, &a->table, dir);
+		else
+			dma_sync_sgtable_for_device(a->dev, &a->table, dir);
+	}
+	if (limpiar)
+		system_heap_sync_range(&buffer->sg_table, offset, len, dir, for_cpu);
+	mutex_unlock(&buffer->lock);
+	return 0;
+}
+
+static int system_heap_dma_buf_begin_cpu_access_partial(struct dma_buf *dmabuf,
+							enum dma_data_direction direction,
+							unsigned int offset, unsigned int len)
+{
+	return system_heap_partial(dmabuf, direction, offset, len, true);
+}
+
+static int system_heap_dma_buf_end_cpu_access_partial(struct dma_buf *dmabuf,
+						      enum dma_data_direction direction,
+						      unsigned int offset, unsigned int len)
+{
+	return system_heap_partial(dmabuf, direction, offset, len, false);
+}
+
 static int system_heap_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 {
 	struct system_heap_buffer *buffer = dmabuf->priv;
@@ -365,6 +445,8 @@ static const struct dma_buf_ops system_heap_buf_ops = {
 	.unmap_dma_buf = system_heap_unmap_dma_buf,
 	.begin_cpu_access = system_heap_dma_buf_begin_cpu_access,
 	.end_cpu_access = system_heap_dma_buf_end_cpu_access,
+	.begin_cpu_access_partial = system_heap_dma_buf_begin_cpu_access_partial,
+	.end_cpu_access_partial = system_heap_dma_buf_end_cpu_access_partial,
 	.mmap = system_heap_mmap,
 	.vmap = system_heap_vmap,
 	.vunmap = system_heap_vunmap,
@@ -472,6 +554,19 @@ static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
 	if (buffer->uncached) {
 		dma_map_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
 		dma_unmap_sgtable(dma_heap_get_dev(heap), table, DMA_BIDIRECTIONAL, 0);
+	} else {
+		/*
+		 * sweet: el ION de msm-4.14 entregaba también así los búferes
+		 * con caché (ion_pages_sync_for_device() al reservar). El vídeo
+		 * los mapea con DMA_ATTR_SKIP_CPU_SYNC contando con ello: si no,
+		 * los ceros de la reserva siguen en la caché de la CPU y pueden
+		 * caer a la RAM encima de un cuadro ya decodificado. Solo se
+		 * escribe la caché (DMA_TO_DEVICE), no se descarta nada.
+		 */
+		if (!dma_map_sgtable(dma_heap_get_dev(heap), table,
+				     DMA_TO_DEVICE, 0))
+			dma_unmap_sgtable(dma_heap_get_dev(heap), table,
+					  DMA_TO_DEVICE, 0);
 	}
 
 	return dmabuf;
@@ -757,6 +852,8 @@ static int __init system_heap_create(void)
 	if (IS_ERR(sys_uncached_heap))
 		return PTR_ERR(sys_uncached_heap);
 
+	/* sweet: también el heap con caché se mapea al reservar */
+	dma_coerce_mask_and_coherent(dma_heap_get_dev(sys_heap), DMA_BIT_MASK(64));
 	dma_coerce_mask_and_coherent(dma_heap_get_dev(sys_uncached_heap), DMA_BIT_MASK(64));
 	mb(); /* make sure we only set allocate/prepare_recycle after dma_mask is set */
 	system_uncached_heap_ops.ops.allocate = system_uncached_heap_allocate;

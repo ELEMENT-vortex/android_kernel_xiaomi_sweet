@@ -11,6 +11,8 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/seq_file.h>
+#include <linux/soc/qcom/vx_lpass.h>
+#include <linux/workqueue.h>
 
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/pinctrl/pinconf.h>
@@ -32,23 +34,86 @@ struct lpi_pinctrl {
 	char __iomem *tlmm_base;
 	char __iomem *slew_base;
 	struct clk_bulk_data clks[MAX_LPI_NUM_CLKS];
+	/* sweet: voto de LPASS solo mientras se accede a los registros */
+	struct mutex vote_lock;
+	struct delayed_work vote_work;
+	unsigned int vote_users;
+	bool clks_on;
 	/* Protects from concurrent register updates */
 	struct mutex lock;
 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
 	const struct lpi_pinctrl_variant_data *data;
 };
 
+/*
+ * sweet: el reloj «core» de LPI es el voto HW de LPASS (LPASS_HW_MACRO).
+ * Upstream lo tomaba en probe para siempre y el ADSP no podía dormir nunca.
+ * Como en msm-4.14 (LPI_AUTO_SUSPEND_DELAY): se vota al acceder a los
+ * registros y se suelta 100 ms después del último acceso. Todos los
+ * accesos pueden dormir (pinctrl con mutex, gpio_chip.can_sleep).
+ */
+#define VX_LPI_SOLTAR_MS	100
+
+static bool lpi_vote_get(struct lpi_pinctrl *pctrl)
+{
+	bool ok;
+	int ret;
+
+	mutex_lock(&pctrl->vote_lock);
+	if (!pctrl->clks_on && vx_lpass_vivo()) {
+		ret = clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
+		if (ret)
+			dev_err_ratelimited(pctrl->dev, "voto LPASS: %d\n", ret);
+		else
+			pctrl->clks_on = true;
+	}
+	pctrl->vote_users++;
+	/* con el ADSP caído, un voto de antes ya no vale (lpi_dev_up en el 4.14) */
+	ok = pctrl->clks_on && vx_lpass_vivo();
+	mutex_unlock(&pctrl->vote_lock);
+
+	/* sin voto no se toca LPASS (acceso sin alimentar = error de bus) */
+	return ok;
+}
+
+static void lpi_vote_put(struct lpi_pinctrl *pctrl)
+{
+	mutex_lock(&pctrl->vote_lock);
+	if (!WARN_ON(!pctrl->vote_users) && !--pctrl->vote_users)
+		mod_delayed_work(system_wq, &pctrl->vote_work,
+				 msecs_to_jiffies(VX_LPI_SOLTAR_MS));
+	mutex_unlock(&pctrl->vote_lock);
+}
+
+static void lpi_vote_work(struct work_struct *work)
+{
+	struct lpi_pinctrl *pctrl = container_of(to_delayed_work(work),
+						 struct lpi_pinctrl, vote_work);
+
+	mutex_lock(&pctrl->vote_lock);
+	if (!pctrl->vote_users && pctrl->clks_on) {
+		clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+		pctrl->clks_on = false;
+	}
+	mutex_unlock(&pctrl->vote_lock);
+}
+
 static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
 			 unsigned int addr)
 {
 	u32 pin_offset;
+	int val;
 
 	if (state->data->flags & LPI_FLAG_USE_PREDEFINED_PIN_OFFSET)
 		pin_offset = state->data->groups[pin].pin_offset;
 	else
 		pin_offset = LPI_TLMM_REG_OFFSET * pin;
 
-	return ioread32(state->tlmm_base + pin_offset + addr);
+	val = lpi_vote_get(state) ?
+	      ioread32(state->tlmm_base + pin_offset + addr) : 0;
+	lpi_vote_put(state);
+
+	return val;
 }
 
 static int lpi_gpio_write(struct lpi_pinctrl *state, unsigned int pin,
@@ -61,7 +126,9 @@ static int lpi_gpio_write(struct lpi_pinctrl *state, unsigned int pin,
 	else
 		pin_offset = LPI_TLMM_REG_OFFSET * pin;
 
-	iowrite32(val, state->tlmm_base + pin_offset + addr);
+	if (lpi_vote_get(state))
+		iowrite32(val, state->tlmm_base + pin_offset + addr);
+	lpi_vote_put(state);
 
 	return 0;
 }
@@ -225,10 +292,14 @@ static int lpi_config_set_slew_rate(struct lpi_pinctrl *pctrl,
 
 	mutex_lock(&pctrl->lock);
 
-	sval = ioread32(reg);
-	sval &= ~(LPI_SLEW_RATE_MASK << slew_offset);
-	sval |= slew << slew_offset;
-	iowrite32(sval, reg);
+	/* sweet: también aquí hace falta el voto */
+	if (lpi_vote_get(pctrl)) {
+		sval = ioread32(reg);
+		sval &= ~(LPI_SLEW_RATE_MASK << slew_offset);
+		sval |= slew << slew_offset;
+		iowrite32(sval, reg);
+	}
+	lpi_vote_put(pctrl);
 
 	mutex_unlock(&pctrl->lock);
 
@@ -503,6 +574,10 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Can't enable clocks\n");
 
+	mutex_init(&pctrl->vote_lock);
+	INIT_DELAYED_WORK(&pctrl->vote_work, lpi_vote_work);
+	pctrl->clks_on = true;
+
 	pctrl->desc.pctlops = &lpi_gpio_pinctrl_ops;
 	pctrl->desc.pmxops = &lpi_gpio_pinmux_ops;
 	pctrl->desc.confops = &lpi_gpio_pinconf_ops;
@@ -536,10 +611,15 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 		goto err_pinctrl;
 	}
 
+	/* soltar el voto tomado en probe cuando no haya accesos */
+	mod_delayed_work(system_wq, &pctrl->vote_work,
+			 msecs_to_jiffies(VX_LPI_SOLTAR_MS));
+
 	return 0;
 
 err_pinctrl:
 	mutex_destroy(&pctrl->lock);
+	cancel_delayed_work_sync(&pctrl->vote_work);
 	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
 
 	return ret;
@@ -552,7 +632,9 @@ void lpi_pinctrl_remove(struct platform_device *pdev)
 	int i;
 
 	mutex_destroy(&pctrl->lock);
-	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+	cancel_delayed_work_sync(&pctrl->vote_work);
+	if (pctrl->clks_on)
+		clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
 
 	for (i = 0; i < pctrl->data->npins; i++)
 		pinctrl_generic_remove_group(pctrl->ctrl, i);

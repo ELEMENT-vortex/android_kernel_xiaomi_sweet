@@ -13,6 +13,7 @@
 
 #include "arm-smmu.h"
 #include "arm-smmu-qcom.h"
+#include <soc/qcom/vx_smmu.h>
 
 #define QCOM_DUMMY_VAL	-1
 
@@ -209,6 +210,20 @@ static bool qcom_adreno_smmu_is_gpu_device(struct device *dev)
 	return false;
 }
 
+static int qcom_adreno_smmu_get_context_ids(const void *cookie, u8 *cbndx,
+					   u16 *asid)
+{
+	const struct arm_smmu_domain *smmu_domain = cookie;
+
+	if (smmu_domain->stage != ARM_SMMU_DOMAIN_S1 ||
+	    smmu_domain->cfg.fmt != ARM_SMMU_CTX_FMT_AARCH64)
+		return -EOPNOTSUPP;
+
+	*cbndx = smmu_domain->cfg.cbndx;
+	*asid = smmu_domain->cfg.asid;
+	return 0;
+}
+
 static const struct io_pgtable_cfg *qcom_adreno_smmu_get_ttbr1_cfg(
 		const void *cookie)
 {
@@ -356,6 +371,7 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 
 	priv = dev_get_drvdata(dev);
 	priv->cookie = smmu_domain;
+	priv->get_context_ids = qcom_adreno_smmu_get_context_ids;
 	priv->get_ttbr1_cfg = qcom_adreno_smmu_get_ttbr1_cfg;
 	priv->set_ttbr0_cfg = qcom_adreno_smmu_set_ttbr0_cfg;
 	priv->get_fault_info = qcom_adreno_smmu_get_fault_info;
@@ -392,12 +408,205 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm6115-mdss" },
 	{ .compatible = "qcom,sm6350-mdss" },
 	{ .compatible = "qcom,sm6375-mdss" },
+	{ .compatible = "qcom,sm7150-mdss" },
+	/* sweet: el IPA de sm7150 iba en S1 bypass en msm-4.14 (ipa_smmu_ap) */
+	{ .compatible = "qcom,sm7150-ipa" },
 	{ .compatible = "qcom,sm8150-mdss" },
 	{ .compatible = "qcom,sm8250-mdss" },
 	{ .compatible = "qcom,sm8450-mdss" },
 	{ .compatible = "qcom,x1e80100-mdss" },
 	{ }
 };
+
+/*
+ * sweet: en sdmmagpie el codificador de Venus usa su búfer persistente a
+ * través de la VM segura CP_NON_PIXEL (SID 0x1084), también en sesiones
+ * normales (msm-4.14 lo forzaba al heap seguro). Las transacciones de ese
+ * SID pasan por la etapa 2 de esa VM, así que las tablas de páginas del
+ * banco de contexto (qcom,secure-vmid en el DT) tienen que poder leerse
+ * desde ella: HLOS RW + VM R. Si no, el hipervisor reinicia la plataforma.
+ * La asignación (SCM, puede dormir) se hace en vx_qcom_smmu_secure_sync(),
+ * que el cliente llama tras mapear; el asignador solo apunta las páginas.
+ */
+struct vx_smmu_secure_page {
+	struct list_head node;
+	void *addr;
+	size_t size;
+	bool assigned;
+	bool busy;
+	bool released;
+};
+
+struct vx_smmu_secure {
+	u32 vmid;
+	spinlock_t lock;
+	struct mutex sync_lock;
+	struct list_head pages;
+};
+
+static void *vx_smmu_secure_alloc(void *cookie, size_t size, gfp_t gfp)
+{
+	struct arm_smmu_domain *smmu_domain = cookie;
+	struct vx_smmu_secure *sec = smmu_domain->vx_secure;
+	struct vx_smmu_secure_page *p;
+	unsigned long flags;
+
+	p = kzalloc(sizeof(*p), gfp);
+	if (!p)
+		return NULL;
+	p->size = PAGE_ALIGN(size);
+	p->addr = alloc_pages_exact(p->size, gfp | __GFP_ZERO);
+	if (!p->addr) {
+		kfree(p);
+		return NULL;
+	}
+	spin_lock_irqsave(&sec->lock, flags);
+	list_add_tail(&p->node, &sec->pages);
+	spin_unlock_irqrestore(&sec->lock, flags);
+	return p->addr;
+}
+
+static void vx_smmu_secure_free(void *cookie, void *pages, size_t size)
+{
+	struct arm_smmu_domain *smmu_domain = cookie;
+	struct vx_smmu_secure *sec = smmu_domain->vx_secure;
+	struct vx_smmu_secure_page *p, *found = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&sec->lock, flags);
+	list_for_each_entry(p, &sec->pages, node) {
+		if (p->addr == pages) {
+			found = p;
+			break;
+		}
+	}
+	if (found && (found->assigned || found->busy)) {
+		/* Se devuelve a HLOS en la próxima sincronización. */
+		found->released = true;
+		found = NULL;
+	} else if (found) {
+		list_del(&found->node);
+	}
+	spin_unlock_irqrestore(&sec->lock, flags);
+
+	if (found) {
+		free_pages_exact(found->addr, found->size);
+		kfree(found);
+	}
+}
+
+int vx_qcom_smmu_secure_sync(struct iommu_domain *domain)
+{
+	struct arm_smmu_domain *smmu_domain;
+	struct vx_smmu_secure *sec;
+	struct vx_smmu_secure_page *p, *todo;
+	unsigned long flags;
+	int ret = 0, n = 0;
+
+	if (!domain)
+		return -EINVAL;
+	smmu_domain = container_of(domain, struct arm_smmu_domain, domain);
+	sec = smmu_domain->vx_secure;
+	if (!sec)
+		return -ENODEV;
+
+	mutex_lock(&sec->sync_lock);
+	for (;;) {
+		todo = NULL;
+		spin_lock_irqsave(&sec->lock, flags);
+		list_for_each_entry(p, &sec->pages, node) {
+			if (p->busy)
+				continue;
+			if ((!p->assigned && !p->released) ||
+			    (p->assigned && p->released)) {
+				p->busy = true;
+				todo = p;
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&sec->lock, flags);
+		if (!todo)
+			break;
+
+		if (!todo->assigned) {
+			const struct qcom_scm_vmperm perms[] = {
+				{ QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RW },
+				{ sec->vmid, QCOM_SCM_PERM_READ },
+			};
+			u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS);
+
+			ret = qcom_scm_assign_mem(virt_to_phys(todo->addr),
+						  todo->size, &src, perms,
+						  ARRAY_SIZE(perms));
+			spin_lock_irqsave(&sec->lock, flags);
+			todo->busy = false;
+			if (!ret)
+				todo->assigned = true;
+			spin_unlock_irqrestore(&sec->lock, flags);
+			if (ret)
+				break;
+			n++;
+		} else {
+			const struct qcom_scm_vmperm perm = {
+				QCOM_SCM_VMID_HLOS, QCOM_SCM_PERM_RWX,
+			};
+			u64 src = BIT_ULL(QCOM_SCM_VMID_HLOS) |
+				  BIT_ULL(sec->vmid);
+
+			ret = qcom_scm_assign_mem(virt_to_phys(todo->addr),
+						  todo->size, &src, &perm, 1);
+			spin_lock_irqsave(&sec->lock, flags);
+			todo->busy = false;
+			if (!ret) {
+				todo->assigned = false;
+				list_del(&todo->node);
+			}
+			spin_unlock_irqrestore(&sec->lock, flags);
+			if (ret)
+				break;
+			free_pages_exact(todo->addr, todo->size);
+			kfree(todo);
+		}
+	}
+	mutex_unlock(&sec->sync_lock);
+
+	if (ret)
+		pr_err("sweet smmu: tabla de páginas para la VM %u: %d\n",
+		       sec->vmid, ret);
+	else if (n)
+		pr_info("sweet smmu: %d tablas de páginas compartidas con la VM %u\n",
+			n, sec->vmid);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(vx_qcom_smmu_secure_sync);
+
+static int vx_smmu_secure_init(struct arm_smmu_domain *smmu_domain,
+			       struct io_pgtable_cfg *pgtbl_cfg,
+			       struct device *dev)
+{
+	struct vx_smmu_secure *sec;
+	u32 vmid;
+
+	if (!dev || device_property_read_u32(dev, "qcom,secure-vmid", &vmid))
+		return 0;
+	if (smmu_domain->vx_secure)
+		return 0;
+
+	sec = kzalloc(sizeof(*sec), GFP_KERNEL);
+	if (!sec)
+		return -ENOMEM;
+	sec->vmid = vmid;
+	spin_lock_init(&sec->lock);
+	mutex_init(&sec->sync_lock);
+	INIT_LIST_HEAD(&sec->pages);
+
+	smmu_domain->vx_secure = sec;
+	pgtbl_cfg->alloc = vx_smmu_secure_alloc;
+	pgtbl_cfg->free = vx_smmu_secure_free;
+	dev_info(dev, "sweet: tablas de páginas compartidas con la VM %u\n",
+		 vmid);
+	return 0;
+}
 
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 		struct io_pgtable_cfg *pgtbl_cfg, struct device *dev)
@@ -414,7 +623,7 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
-	return 0;
+	return vx_smmu_secure_init(smmu_domain, pgtbl_cfg, dev);
 }
 
 static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)

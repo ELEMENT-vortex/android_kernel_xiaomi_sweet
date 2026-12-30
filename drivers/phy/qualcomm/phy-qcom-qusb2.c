@@ -427,6 +427,20 @@ struct override_params {
 	struct override_param hsdisc_trim;
 };
 
+/*
+ * sweet: ajuste del PHY para esta placa, con los valores del DT de Xiaomi
+ * (qcom,qusb-phy-init-seq y qcom,qusb-phy-host-init-seq): preénfasis, corriente
+ * del PLL y calibración de cada chip. Por sí solo no evita que el PC pierda adb
+ * al poco de arrancar (error 31).
+ */
+static bool vx_ajuste = true;
+module_param(vx_ajuste, bool, 0644);
+MODULE_PARM_DESC(vx_ajuste, "usar el ajuste por placa del DT; 0 = genérico");
+
+enum vx_qusb2_reg {
+	VX_BIAS2, VX_IMP1, VX_IMP2, VX_TUNE1, VX_TUNE4, VX_CHG2, VX_NUM
+};
+
 /**
  * struct qusb2_phy - structure holding qusb2 phy attributes
  *
@@ -468,6 +482,10 @@ struct qusb2_phy {
 	bool has_se_clk_scheme;
 	bool phy_initialized;
 	enum phy_mode mode;
+
+	u8 vx_val[2][VX_NUM];	/* [0] teléfono, [1] anfitrión (OTG) */
+	bool vx_tiene[2];
+	int vx_chip;		/* calibración del chip; -1 sin leer */
 };
 
 static inline void qusb2_write_mask(void __iomem *base, u32 offset,
@@ -618,12 +636,78 @@ static void qusb2_phy_set_tune2_param(struct qusb2_phy *qphy)
 				 hstx_trim << HSTX_TRIM_SHIFT, HSTX_TRIM_MASK);
 }
 
+static bool vx_es_host(enum phy_mode mode)
+{
+	switch (mode) {
+	case PHY_MODE_USB_HOST:
+	case PHY_MODE_USB_HOST_LS:
+	case PHY_MODE_USB_HOST_FS:
+	case PHY_MODE_USB_HOST_HS:
+	case PHY_MODE_USB_HOST_SS:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Llamar con el PHY apagado (POWER_DOWN) */
+static void vx_qusb2_ajusta(struct qusb2_phy *qphy)
+{
+	const unsigned int *regs = qphy->cfg->regs;
+	bool host = vx_es_host(qphy->mode);
+	const u8 *v = qphy->vx_val[host];
+	u8 tune1 = v[VX_TUNE1];
+	u8 *fusible;
+
+	if (!vx_ajuste || !qphy->vx_tiene[host])
+		return;
+
+	if (qphy->vx_chip < 0 && qphy->cell) {
+		fusible = nvmem_cell_read(qphy->cell, NULL);
+		if (!IS_ERR(fusible)) {
+			qphy->vx_chip = fusible[0] & 0x7;
+			kfree(fusible);
+		}
+	}
+
+	/* TUNE1[6:4] lo da cada chip; como en el 4.14, el 0 también vale */
+	if (qphy->vx_chip >= 0) {
+		tune1 &= ~GENMASK(6, 4);
+		tune1 |= qphy->vx_chip << HSTX_TRIM_SHIFT;
+	}
+
+	writel(v[VX_BIAS2], qphy->base + QUSB2PHY_PLL_BIAS_CONTROL_2);
+	writel(v[VX_IMP1], qphy->base + QUSB2PHY_IMP_CTRL1);
+	writel(v[VX_IMP2], qphy->base + QUSB2PHY_IMP_CTRL2);
+	writel(tune1, qphy->base + regs[QUSB2PHY_PORT_TUNE1]);
+	writel(v[VX_TUNE4], qphy->base + regs[QUSB2PHY_PORT_TUNE4]);
+	writel(v[VX_CHG2], qphy->base + QUSB2PHY_CHG_CTRL2);
+	/* Que llegue antes de encender el PHY */
+	readl(qphy->base + QUSB2PHY_CHG_CTRL2);
+
+	dev_info(&qphy->phy->dev, "sweet: ajuste de %s, TUNE1 0x%02x (chip %d)\n",
+		 host ? "anfitrión" : "teléfono", tune1, qphy->vx_chip);
+}
+
 static int qusb2_phy_set_mode(struct phy *phy,
 			      enum phy_mode mode, int submode)
 {
 	struct qusb2_phy *qphy = phy_get_drvdata(phy);
+	bool cambia = vx_es_host(mode) != vx_es_host(qphy->mode);
 
 	qphy->mode = mode;
+
+	if (!cambia || !qphy->phy_initialized || !vx_ajuste ||
+	    !qphy->vx_tiene[vx_es_host(mode)])
+		return 0;
+
+	/* Teléfono y anfitrión llevan ajustes distintos */
+	qusb2_setbits(qphy->base, qphy->cfg->regs[QUSB2PHY_PORT_POWERDOWN],
+		      POWER_DOWN);
+	vx_qusb2_ajusta(qphy);
+	qusb2_clrbits(qphy->base, qphy->cfg->regs[QUSB2PHY_PORT_POWERDOWN],
+		      POWER_DOWN);
+	usleep_range(150, 160);
 
 	return 0;
 }
@@ -807,6 +891,8 @@ static int qusb2_phy_init(struct phy *phy)
 
 	/* Set efuse value for tuning the PHY */
 	qusb2_phy_set_tune2_param(qphy);
+
+	vx_qusb2_ajusta(qphy);
 
 	/* Enable the PHY */
 	qusb2_clrbits(qphy->base, cfg->regs[QUSB2PHY_PORT_POWERDOWN],
@@ -1092,6 +1178,12 @@ static int qusb2_phy_probe(struct platform_device *pdev)
 		or->hsdisc_trim.value = (u8)value;
 		or->hsdisc_trim.override = true;
 	}
+
+	qphy->vx_chip = -1;
+	qphy->vx_tiene[0] = !of_property_read_u8_array(dev->of_node,
+			"vortex,ajuste-dispositivo", qphy->vx_val[0], VX_NUM);
+	qphy->vx_tiene[1] = !of_property_read_u8_array(dev->of_node,
+			"vortex,ajuste-anfitrion", qphy->vx_val[1], VX_NUM);
 
 	dev_set_drvdata(dev, qphy);
 

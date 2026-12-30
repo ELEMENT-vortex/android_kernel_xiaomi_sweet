@@ -270,6 +270,27 @@ impl<T: RegulatorState> Regulator<T> {
         to_result(voltage).map(|()| Voltage::from_microvolts(voltage))
     }
 
+    /// Sets the load, in microamps, that this consumer will draw.
+    ///
+    /// The regulator core adds up the load of every consumer to pick the most
+    /// efficient operating mode.
+    pub fn set_load(&self, load_ua: i32) -> Result {
+        // SAFETY: Safe as per the type invariants of `Regulator`.
+        to_result(unsafe { bindings::regulator_set_load(self.inner, load_ua) })
+    }
+
+    /// Returns the number of voltages that the regulator can be set to.
+    ///
+    /// It is zero for regulators whose voltage cannot be listed, such as
+    /// switches or the dummy regulator.
+    pub fn count_voltages(&self) -> usize {
+        // SAFETY: Safe as per the type invariants of `Regulator`.
+        let count = unsafe { bindings::regulator_count_voltages(self.inner) };
+
+        // A negative value is an error: there is no list of voltages.
+        count.try_into().unwrap_or(0)
+    }
+
     fn get_internal(dev: &Device, name: &CStr) -> Result<Regulator<T>> {
         // SAFETY: It is safe to call `regulator_get()`, on a device pointer
         // received from the C code.

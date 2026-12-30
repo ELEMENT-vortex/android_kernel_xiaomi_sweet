@@ -41,6 +41,8 @@
  * @addr:		Resource address as looped up using resource name from
  *			cmd-db
  * @state_synced:	Indicator that sync_state has been invoked for the rpmhpd resource
+ * @active_floor:	corner mínimo en el conjunto activo (CPU despierta); el de
+ *			reposo no se toca
  */
 struct rpmhpd {
 	struct device	*dev;
@@ -57,11 +59,13 @@ struct rpmhpd {
 	const char	*res_name;
 	u32		addr;
 	bool		state_synced;
+	unsigned int	active_floor;
 };
 
 struct rpmhpd_desc {
 	struct rpmhpd **rpmhpds;
 	size_t num_pds;
+	unsigned int active_floor_level;	/* solo cx.lvl y mx.lvl */
 };
 
 static DEFINE_MUTEX(rpmhpd_lock);
@@ -418,9 +422,16 @@ static struct rpmhpd *sm7150_rpmhpds[] = {
 	[RPMHPD_MSS] = &mss,
 };
 
+/*
+ * sweet: en el 4.14 gcc_cpuss_ahb_clk_src (crítico, vdd_cx_ao en LOW_SVS)
+ * impedía que CX bajase a retención con la CPU despierta. Aquí ningún reloj
+ * vota: al cerrarse el puerto del Bluetooth, CX y MX caían a retención (0x10)
+ * con la pantalla, el UFS y el USB en marcha.
+ */
 static const struct rpmhpd_desc sm7150_desc = {
 	.rpmhpds = sm7150_rpmhpds,
 	.num_pds = ARRAY_SIZE(sm7150_rpmhpds),
+	.active_floor_level = RPMH_REGULATOR_LEVEL_LOW_SVS,
 };
 
 /* SM8150 RPMH powerdomains */
@@ -860,7 +871,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 				&peer_sleep_corner);
 	}
 
-	active_corner = max(this_active_corner, peer_active_corner);
+	active_corner = max3(this_active_corner, peer_active_corner, pd->active_floor);
 
 	ret = rpmhpd_send_corner(pd, RPMH_ACTIVE_ONLY_STATE, active_corner,
 				 active_corner > pd->active_corner);
@@ -1050,6 +1061,17 @@ static int rpmhpd_probe(struct platform_device *pdev)
 		ret = rpmhpd_update_level_mapping(rpmhpds[i]);
 		if (ret)
 			return ret;
+
+		if (desc->active_floor_level &&
+		    (!strcmp(rpmhpds[i]->res_name, "cx.lvl") ||
+		     !strcmp(rpmhpds[i]->res_name, "mx.lvl"))) {
+			int j;
+
+			for (j = 0; j < rpmhpds[i]->level_count - 1; j++)
+				if (rpmhpds[i]->level[j] >= desc->active_floor_level)
+					break;
+			rpmhpds[i]->active_floor = j;
+		}
 
 		rpmhpds[i]->pd.power_off = rpmhpd_power_off;
 		rpmhpds[i]->pd.power_on = rpmhpd_power_on;

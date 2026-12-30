@@ -37,6 +37,10 @@
 #define PCS_READY				BIT(0)
 
 #define PHY_INIT_COMPLETE_TIMEOUT		10000
+/* sweet: el 4.14 de Xiaomi espera hasta 1 s; aquí, en cuatro intentos */
+#define VX_PHY_INTENTOS				4
+#define VX_PHY_ESPERA_US			100000
+#define VX_PHY_ESPERA_ULTIMA_US			1000000
 
 #define NUM_OVERLAY				2
 
@@ -445,17 +449,23 @@ static const struct qmp_phy_init_tbl sm7150_ufsphy_rx[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V3_RX_UCDR_PI_CONTROLS, 0x81),
 	QMP_PHY_INIT_CFG(QSERDES_V3_RX_UCDR_FASTLOCK_COUNT_LOW, 0x80),
 	QMP_PHY_INIT_CFG(QSERDES_V3_RX_RX_MODE_00, 0x59),
+	QMP_PHY_INIT_CFG(QSERDES_V3_RX_UCDR_FO_GAIN, 0x0c),
 };
 
+/*
+ * sweet: la tabla del 4.14 de Xiaomi (phy-qcom-ufs-qmp-v3.h). Faltaban los dos
+ * niveles de énfasis; MULTI_LANE_CTRL1 solo se escribe con dos carriles.
+ */
 static const struct qmp_phy_init_tbl sm7150_ufsphy_pcs[] = {
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_RX_SIGDET_CTRL2, 0x6f),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_TX_LARGE_AMP_DRV_LVL, 0x0f),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_TX_SMALL_AMP_DRV_LVL, 0x02),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_RX_SYM_RESYNC_CTRL, 0x03),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_TX_MID_TERM_CTRL1, 0x43),
+	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_TX_LARGE_AMP_POST_EMP_LVL, 0x12),
+	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_TX_SMALL_AMP_POST_EMP_LVL, 0x0f),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_RX_SIGDET_CTRL1, 0x0f),
 	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_RX_MIN_HIBERN8_TIME, 0xff),
-	QMP_PHY_INIT_CFG(QPHY_V3_PCS_UFS_MULTI_LANE_CTRL1, 0x02),
 };
 
 static const struct qmp_phy_init_tbl sm8150_ufsphy_serdes[] = {
@@ -1115,6 +1125,9 @@ struct qmp_phy_cfg {
 
 	/* true, if PCS block has no separate SW_RESET register */
 	bool no_pcs_sw_reset;
+
+	/* sweet: las dos alimentaciones del PHY no se cortan nunca */
+	bool vx_siempre_encendido;
 };
 
 struct qmp_ufs {
@@ -1133,6 +1146,8 @@ struct qmp_ufs {
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct regulator_bulk_data *vregs;
+	/* sweet: consumidores sin carga que las mantienen encendidas */
+	struct regulator_bulk_data vx_fijas[2];
 	struct reset_control *ufs_reset;
 
 	struct phy *phy;
@@ -1462,6 +1477,18 @@ static const struct qmp_phy_cfg sm7150_ufsphy_cfg = {
 	.regs			= ufsphy_v3_regs_layout,
 
 	.no_pcs_sw_reset	= true,
+
+	/*
+	 * sweet sweet: el 4.14 de Xiaomi no corta nunca ninguna de las dos al
+	 * dormir. vdda-phy (L4A, 0,88 V) lleva «vdda-phy-always-on»; vdda-pll
+	 * (L3C, 1,2 V) alimenta además la salida del reloj de la memoria
+	 * («qcom,vddp-ref-clk») y con spm-level 3 ese voto no se suelta. Al
+	 * cortarlas, si la suspensión se cancela a los pocos milisegundos, el
+	 * PHY puede no volver a enganchar («phy initialization timed-out» en
+	 * todos los intentos): el UFS desaparece, init cae y el teléfono se
+	 * reinicia o se queda en negro (24/12, 60 ms después de dormirse).
+	 */
+	.vx_siempre_encendido	= true,
 };
 
 static const struct qmp_phy_cfg sm8150_ufsphy_cfg = {
@@ -1854,9 +1881,8 @@ err_disable_regulators:
 	return ret;
 }
 
-static int qmp_ufs_phy_calibrate(struct phy *phy)
+static int vx_ufs_calibrar(struct qmp_ufs *qmp, unsigned int espera_us)
 {
-	struct qmp_ufs *qmp = phy_get_drvdata(phy);
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
 	void __iomem *pcs = qmp->pcs;
 	void __iomem *status;
@@ -1881,14 +1907,71 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 	qphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START);
 
 	status = pcs + cfg->regs[QPHY_PCS_READY_STATUS];
-	ret = readl_poll_timeout(status, val, (val & PCS_READY), 200,
-				 PHY_INIT_COMPLETE_TIMEOUT);
+	ret = readl_poll_timeout(status, val, (val & PCS_READY), 200, espera_us);
 	if (ret) {
 		dev_err(qmp->dev, "phy initialization timed-out\n");
+		if (cfg->vx_siempre_encendido)
+			dev_err(qmp->dev, "sweet: pcs=%#x pll=%#x phy=%d/%d uV pll=%d/%d uV\n",
+				val, readl(qmp->serdes + QSERDES_V3_COM_C_READY_STATUS),
+				regulator_is_enabled(qmp->vregs[0].consumer),
+				regulator_get_voltage(qmp->vregs[0].consumer),
+				regulator_is_enabled(qmp->vregs[1].consumer),
+				regulator_get_voltage(qmp->vregs[1].consumer));
 		return ret;
 	}
 
 	return 0;
+}
+
+/*
+ * sweet: quitar de verdad la corriente al PHY, también la de los consumidores
+ * fijos, y volver a dársela después de un rato para que las líneas se descarguen.
+ */
+static void vx_ufs_cortar(struct qmp_ufs *qmp, unsigned int ms)
+{
+	const struct qmp_phy_cfg *cfg = qmp->cfg;
+	int ret;
+
+	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+	regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
+	regulator_bulk_disable(ARRAY_SIZE(qmp->vx_fijas), qmp->vx_fijas);
+
+	msleep(ms);
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(qmp->vx_fijas), qmp->vx_fijas);
+	if (!ret)
+		ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
+	if (!ret)
+		ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
+	if (ret)
+		dev_err(qmp->dev, "sweet: no se pudo volver a encender el PHY (%d)\n", ret);
+	qphy_setbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+}
+
+static int qmp_ufs_phy_calibrate(struct phy *phy)
+{
+	static const unsigned int corte_ms[VX_PHY_INTENTOS - 1] = { 5, 50, 300 };
+	struct qmp_ufs *qmp = phy_get_drvdata(phy);
+	int ret, i;
+
+	if (!qmp->cfg->vx_siempre_encendido)
+		return vx_ufs_calibrar(qmp, PHY_INIT_COMPLETE_TIMEOUT);
+
+	for (i = 0; ; i++) {
+		ret = vx_ufs_calibrar(qmp, i == VX_PHY_INTENTOS - 1 ?
+				      VX_PHY_ESPERA_ULTIMA_US : VX_PHY_ESPERA_US);
+		if (ret != -ETIMEDOUT || i == VX_PHY_INTENTOS - 1)
+			break;
+		dev_warn(qmp->dev, "sweet: intento %d de %d; %u ms sin corriente\n",
+			 i + 1, VX_PHY_INTENTOS, corte_ms[i]);
+		vx_ufs_cortar(qmp, corte_ms[i]);
+	}
+
+	if (!ret && i)
+		dev_warn(qmp->dev, "sweet: el PHY engancha en el intento %d\n", i + 1);
+
+	return ret;
 }
 
 static int qmp_ufs_power_off(struct phy *phy)
@@ -2101,6 +2184,13 @@ static int qmp_ufs_parse_dt(struct qmp_ufs *qmp)
 	return 0;
 }
 
+static void vx_ufs_soltar_fijas(void *data)
+{
+	struct qmp_ufs *qmp = data;
+
+	regulator_bulk_disable(ARRAY_SIZE(qmp->vx_fijas), qmp->vx_fijas);
+}
+
 static int qmp_ufs_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2128,6 +2218,22 @@ static int qmp_ufs_probe(struct platform_device *pdev)
 					    &qmp->vregs);
 	if (ret)
 		return ret;
+
+	if (qmp->cfg->vx_siempre_encendido) {
+		qmp->vx_fijas[0].supply = "vdda-phy";
+		qmp->vx_fijas[1].supply = "vdda-pll";
+		ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(qmp->vx_fijas),
+					      qmp->vx_fijas);
+		if (ret)
+			return ret;
+		ret = regulator_bulk_enable(ARRAY_SIZE(qmp->vx_fijas),
+					    qmp->vx_fijas);
+		if (ret)
+			return dev_err_probe(dev, ret, "alimentación fija del PHY\n");
+		ret = devm_add_action_or_reset(dev, vx_ufs_soltar_fijas, qmp);
+		if (ret)
+			return ret;
+	}
 
 	/* Check for legacy binding with child node. */
 	np = of_get_next_available_child(dev->of_node, NULL);

@@ -1065,6 +1065,10 @@ static struct clk_branch gcc_boot_rom_ahb_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_boot_rom_ahb_clk",
 			.ops = &clk_branch2_ops,
+			/* sweet: sin consumidor en el DTB; encendido como
+			 * hasta ahora (retención de arranque). No cuelga de
+			 * bi_tcxo. */
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -1106,6 +1110,13 @@ static struct clk_branch gcc_ce1_ahb_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_ce1_ahb_clk",
 			.ops = &clk_branch2_ops,
+			/*
+			 * sweet: TZ (Keymaster) usa CE1 y qseecom_dn va con
+			 * ce_hold=0 sin relojes en el DTB: hasta ahora solo los
+			 * mantenía la retención de arranque. Siguen siempre
+			 * encendidos (no cuelgan de bi_tcxo).
+			 */
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -1119,6 +1130,13 @@ static struct clk_branch gcc_ce1_axi_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_ce1_axi_clk",
 			.ops = &clk_branch2_ops,
+			/*
+			 * sweet: TZ (Keymaster) usa CE1 y qseecom_dn va con
+			 * ce_hold=0 sin relojes en el DTB: hasta ahora solo los
+			 * mantenía la retención de arranque. Siguen siempre
+			 * encendidos (no cuelgan de bi_tcxo).
+			 */
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -1132,6 +1150,7 @@ static struct clk_branch gcc_ce1_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_ce1_clk",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_DONT_HOLD_STATE,
 		},
 	},
 };
@@ -1371,6 +1390,7 @@ static struct clk_branch gcc_gpu_snoc_dvm_gfx_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_gpu_snoc_dvm_gfx_clk",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_DONT_HOLD_STATE,
 		},
 	},
 };
@@ -2639,6 +2659,10 @@ static struct clk_branch gcc_vs_ctrl_ahb_clk = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "gcc_vs_ctrl_ahb_clk",
 			.ops = &clk_branch2_ops,
+			/* sweet: sin consumidor en el DTB; encendido como
+			 * hasta ahora (retención de arranque). No cuelga de
+			 * bi_tcxo. */
+			.flags = CLK_IS_CRITICAL,
 		},
 	},
 };
@@ -3023,6 +3047,7 @@ static int gcc_sm7150_probe(struct platform_device *pdev)
 static struct platform_driver gcc_sm7150_driver = {
 	.probe = gcc_sm7150_probe,
 	.driver = {
+		.sync_state = qcom_cc_sync_state, /* sweet: ver common.c */
 		.name = "gcc-sm7150",
 		.of_match_table = gcc_sm7150_match_table,
 	},

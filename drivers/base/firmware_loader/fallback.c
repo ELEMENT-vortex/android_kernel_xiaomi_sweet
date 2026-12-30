@@ -8,6 +8,8 @@
 #include <linux/sysctl.h>
 #include <linux/module.h>
 
+#include <linux/property.h>
+
 #include "fallback.h"
 #include "firmware.h"
 
@@ -188,7 +190,16 @@ static bool fw_force_sysfs_fallback(u32 opt_flags)
 	return true;
 }
 
-static bool fw_run_sysfs_fallback(u32 opt_flags)
+static bool fw_device_uses_sysfs_fallback(struct device *dev)
+{
+	/* Remoteproc requests the image on a child and the segments on its parent. */
+	return dev &&
+	       (device_property_read_bool(dev, "vortex,firmware-sysfs-fallback") ||
+		(dev->parent &&
+		 device_property_read_bool(dev->parent, "vortex,firmware-sysfs-fallback")));
+}
+
+static bool fw_run_sysfs_fallback(struct device *dev, u32 opt_flags)
 {
 	int ret;
 
@@ -205,7 +216,8 @@ static bool fw_run_sysfs_fallback(u32 opt_flags)
 	if (ret < 0)
 		return false;
 
-	return fw_force_sysfs_fallback(opt_flags);
+	return fw_force_sysfs_fallback(opt_flags) ||
+	       ((opt_flags & FW_OPT_UEVENT) && fw_device_uses_sysfs_fallback(dev));
 }
 
 /**
@@ -235,7 +247,7 @@ int firmware_fallback_sysfs(struct firmware *fw, const char *name,
 			    u32 opt_flags,
 			    int ret)
 {
-	if (!fw_run_sysfs_fallback(opt_flags))
+	if (!fw_run_sysfs_fallback(device, opt_flags))
 		return ret;
 
 	if (!(opt_flags & FW_OPT_NO_WARN))

@@ -146,7 +146,7 @@ static const struct alpha_pll_config camcc_pll2_config = {
 
 static struct clk_alpha_pll camcc_pll2 = {
 	.offset = 0x2000,
-	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_FABIA],
+	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_AGERA],
 	.clkr = {
 		.hw.init = &(const struct clk_init_data) {
 			.name = "camcc_pll2",
@@ -176,7 +176,7 @@ static struct clk_alpha_pll_postdiv camcc_pll2_out_aux = {
 	.offset = 0x2000,
 	.post_div_shift = 8,
 	.width = 2,
-	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_FABIA],
+	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_AGERA],
 	.clkr.hw.init = &(const struct clk_init_data) {
 		.name = "camcc_pll2_out_aux",
 		.parent_hws = (const struct clk_hw*[]) {
@@ -192,7 +192,7 @@ static struct clk_alpha_pll_postdiv camcc_pll2_out_main = {
 	.offset = 0x2000,
 	.post_div_shift = 8,
 	.width = 2,
-	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_FABIA],
+	.regs = clk_alpha_pll_regs[CLK_ALPHA_PLL_TYPE_AGERA],
 	.clkr.hw.init = &(const struct clk_init_data) {
 		.name = "camcc_pll2_out_main",
 		.parent_hws = (const struct clk_hw*[]) {
@@ -1842,6 +1842,7 @@ static struct gdsc camcc_bps_gdsc = {
 		.name = "camcc_bps_gdsc",
 	},
 	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -1871,6 +1872,7 @@ static struct gdsc camcc_ipe_0_gdsc = {
 		.name = "camcc_ipe_0_gdsc",
 	},
 	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -1880,6 +1882,7 @@ static struct gdsc camcc_ipe_1_gdsc = {
 		.name = "camcc_ipe_1_gdsc",
 	},
 	.flags = HW_CTRL | POLL_CFG_GDSCR,
+	.parent = &camcc_titan_top_gdsc.pd,
 	.pwrsts = PWRSTS_OFF_ON,
 };
 
@@ -2045,6 +2048,7 @@ static int camcc_sm7150_probe(struct platform_device *pdev)
 static struct platform_driver camcc_sm7150_driver = {
 	.probe = camcc_sm7150_probe,
 	.driver = {
+		.sync_state = qcom_cc_sync_state, /* sweet: ver common.c */
 		.name = "camcc-sm7150",
 		.of_match_table = camcc_sm7150_match_table,
 	},

@@ -261,6 +261,32 @@ void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
 
+/*
+ * sweet: cpufreq vota la DDR en cada cambio de frecuencia (cientos por
+ * segundo) y más de la mitad de las órdenes repetían el valor anterior. Un BCM
+ * se salta si no cambia en ningún estado. Si AMC y WAKE difieren hay que
+ * reenviarlo: tras dormir, el hardware se queda con el valor WAKE.
+ */
+static bool vx_dedup = true;
+module_param(vx_dedup, bool, 0644);
+MODULE_PARM_DESC(vx_dedup, "no reenviar votos RPMh que no cambian");
+
+static bool vx_vote_unchanged(const struct qcom_icc_bcm *bcm)
+{
+	return vx_dedup && bcm->vx_sent &&
+	       bcm->vote_x[QCOM_ICC_BUCKET_AMC] == bcm->vote_x[QCOM_ICC_BUCKET_WAKE] &&
+	       bcm->vote_y[QCOM_ICC_BUCKET_AMC] == bcm->vote_y[QCOM_ICC_BUCKET_WAKE] &&
+	       !memcmp(bcm->vx_x, bcm->vote_x, sizeof(bcm->vx_x)) &&
+	       !memcmp(bcm->vx_y, bcm->vote_y, sizeof(bcm->vx_y));
+}
+
+static void vx_vote_sent(struct qcom_icc_bcm *bcm, bool ok)
+{
+	bcm->vx_sent = ok;
+	memcpy(bcm->vx_x, bcm->vote_x, sizeof(bcm->vx_x));
+	memcpy(bcm->vx_y, bcm->vote_y, sizeof(bcm->vx_y));
+}
+
 /**
  * qcom_icc_bcm_voter_commit - generates and commits tcs cmds based on bcms
  * @voter: voter that needs flushing
@@ -292,6 +318,12 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			bcm_aggregate(bcm);
 	}
 
+	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
+		if (vx_vote_unchanged(bcm))
+			list_del_init(&bcm->list);
+	if (list_empty(&voter->commit_list))
+		goto out;
+
 	/*
 	 * Pre sort the BCMs based on VCD for ease of generating a command list
 	 * that groups the BCMs with the same VCD together. VCDs are numbered
@@ -316,11 +348,15 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 			       cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+		list_for_each_entry(bcm, &voter->commit_list, list)
+			vx_vote_sent(bcm, false);
 		goto out;
 	}
 
-	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
+	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list) {
+		vx_vote_sent(bcm, true);
 		list_del_init(&bcm->list);
+	}
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->ws_list, ws_list) {
 		/*
@@ -347,6 +383,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending WAKE RPMH requests (%d)\n", ret);
+		list_for_each_entry(bcm, &voter->commit_list, list)
+			bcm->vx_sent = false;
 		goto out;
 	}
 
@@ -355,6 +393,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	ret = rpmh_write_batch(voter->dev, RPMH_SLEEP_STATE, cmds, commit_idx);
 	if (ret) {
 		pr_err("Error sending SLEEP RPMH requests (%d)\n", ret);
+		list_for_each_entry(bcm, &voter->commit_list, list)
+			bcm->vx_sent = false;
 		goto out;
 	}
 

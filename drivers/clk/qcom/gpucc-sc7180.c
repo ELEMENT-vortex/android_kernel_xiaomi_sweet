@@ -152,6 +152,7 @@ static struct clk_branch gpu_cc_cxo_clk = {
 		.hw.init = &(struct clk_init_data){
 			.name = "gpu_cc_cxo_clk",
 			.ops = &clk_branch2_ops,
+			.flags = CLK_DONT_HOLD_STATE,
 		},
 	},
 };
@@ -248,6 +249,7 @@ static int gpu_cc_sc7180_probe(struct platform_device *pdev)
 static struct platform_driver gpu_cc_sc7180_driver = {
 	.probe = gpu_cc_sc7180_probe,
 	.driver = {
+		.sync_state = qcom_cc_sync_state, /* sweet: ver common.c */
 		.name = "sc7180-gpucc",
 		.of_match_table = gpu_cc_sc7180_match_table,
 	},

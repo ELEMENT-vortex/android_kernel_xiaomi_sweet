@@ -11,6 +11,8 @@
 #include <linux/irq.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/sched/debug.h>
+#include <linux/nmi.h>
 #include <linux/random.h>
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
@@ -118,6 +120,41 @@ bool synchronize_hardirq(unsigned int irq)
 }
 EXPORT_SYMBOL(synchronize_hardirq);
 
+/*
+ * sweet: disable_irq() lleva 5 s esperando a un hilo de interrupción que no
+ * acaba. Se escribe dónde está: en sweet, ipa_suspend() se quedó aquí 60 s y
+ * dpm_watchdog solo enseña al que espera, no al culpable.
+ */
+static void vx_irq_atascada(struct irq_desc *desc)
+{
+	static atomic_t veces = ATOMIC_INIT(0);
+	struct task_struct *hilo[2] = { };
+	struct irqaction *action;
+	int i, n = 0;
+
+	if (atomic_inc_return(&veces) > 6)
+		return;
+
+	scoped_guard(raw_spinlock_irqsave, &desc->lock) {
+		for_each_action_of_desc(desc, action) {
+			if (!action->thread || n == ARRAY_SIZE(hilo))
+				continue;
+			hilo[n++] = get_task_struct(action->thread);
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		pr_warn("sweet: la interrupción %u no termina: hilo %s, estado %c, núcleo %u\n",
+			irq_desc_get_irq(desc), hilo[i]->comm,
+			task_state_to_char(hilo[i]), task_cpu(hilo[i]));
+		if (task_is_running(hilo[i]))
+			trigger_single_cpu_backtrace(task_cpu(hilo[i]));
+		else
+			sched_show_task(hilo[i]);
+		put_task_struct(hilo[i]);
+	}
+}
+
 static void __synchronize_irq(struct irq_desc *desc)
 {
 	synchronize_irqwork(desc);
@@ -128,7 +165,9 @@ static void __synchronize_irq(struct irq_desc *desc)
 	 * threaded handlers are active.
 	 */
 	trace_android_vh_sync_irq_wait_start(desc);
-	wait_event(desc->wait_for_threads, !atomic_read(&desc->threads_active));
+	while (!wait_event_timeout(desc->wait_for_threads,
+				   !atomic_read(&desc->threads_active), 5 * HZ))
+		vx_irq_atascada(desc);
 	trace_android_vh_sync_irq_wait_finish(desc);
 }
 
@@ -155,6 +194,36 @@ void synchronize_irq(unsigned int irq)
 		__synchronize_irq(desc);
 }
 EXPORT_SYMBOL(synchronize_irq);
+
+/**
+ * vx_disable_irq_timeout - disable_irq() que no espera para siempre
+ * @irq: interrupción
+ * @timeout: espera máxima, en jiffies
+ *
+ * sweet: para los .suspend de los drivers. Si el hilo de la interrupción no
+ * acaba a tiempo, se escribe dónde está, la interrupción queda como estaba y
+ * se devuelve -EBUSY: se cancela ese sueño en vez de colgar el teléfono.
+ */
+int vx_disable_irq_timeout(unsigned int irq, unsigned long timeout)
+{
+	struct irq_desc *desc = irq_to_desc(irq);
+
+	might_sleep();
+	if (!desc)
+		return -EINVAL;
+
+	disable_irq_nosync(irq);
+	synchronize_irqwork(desc);
+	__synchronize_hardirq(desc, true);
+	if (wait_event_timeout(desc->wait_for_threads,
+			       !atomic_read(&desc->threads_active), timeout))
+		return 0;
+
+	vx_irq_atascada(desc);
+	enable_irq(irq);
+	return -EBUSY;
+}
+EXPORT_SYMBOL_GPL(vx_disable_irq_timeout);
 
 #ifdef CONFIG_SMP
 cpumask_var_t irq_default_affinity;
