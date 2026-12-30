@@ -1,183 +1,79 @@
-# How do I submit patches to Android Common Kernels
+# Linux 6.18 for the Redmi Note 10 Pro (sweet)
 
-1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
-   These patches will be merged automatically in the corresponding common kernels. If the patch is already
-   in upstream Linux, post a backport of the patch that conforms to the patch requirements below.
-   - Do not send patches upstream that contain only symbol exports. To be considered for upstream Linux,
-additions of `EXPORT_SYMBOL_GPL()` require an in-tree modular driver that uses the symbol -- so include
-the new driver or changes to an existing driver in the same patchset as the export.
-   - When sending patches upstream, the commit message must contain a clear case for why the patch
-is needed and beneficial to the community. Enabling out-of-tree drivers or functionality is not
-a persuasive case.
+Base source for running Android with Linux **6.18** on the Redmi Note 10 Pro (**sweet**, Snapdragon 732G / SM7150) instead of the usual 4.14.
 
-2. LESS GOOD: Develop your patches out-of-tree (from an upstream Linux point-of-view). Unless these are
-   fixing an Android-specific bug, these are very unlikely to be accepted unless they have been
-   coordinated with kernel-team@android.com. If you want to proceed, post a patch that conforms to the
-   patch requirements below.
+It is the Android Common Kernel `android17-6.18-lts` (Linux 6.18.70) with the device drivers ported to 6.18: display, GPU, camera, video, audio, modem, Wi-Fi, Bluetooth, NFC, IR, haptics, fingerprint, touch, microSD, USB and charging.
 
-# Common Kernel patch requirements
+This is only the base: **no root** (no FinaSU, KernelSU or SUSFS), no extra apps and no test tools. **VORTEX** is a separate kernel built on top of it, with more changes. If you only want to use a kernel, install VORTEX.
 
-- All patches must conform to the Linux kernel coding standards and pass `scripts/checkpatch.pl`
-- Patches shall not break gki_defconfig or allmodconfig builds for arm, arm64, x86, x86_64 architectures
-(see  https://source.android.com/setup/build/building-kernels)
-- If the patch is not merged from an upstream branch, the subject must be tagged with the type of patch:
-`UPSTREAM:`, `BACKPORT:`, `FROMGIT:`, `FROMLIST:`, or `ANDROID:`.
-- All patches must have a `Change-Id:` tag (see https://gerrit-review.googlesource.com/Documentation/user-changeid.html)
-- If an Android bug has been assigned, there must be a `Bug:` tag.
-- All patches must have a `Signed-off-by:` tag by the author and the submitter
+> **Status: experimental.** The drivers are the ones VORTEX uses, but this base without root has not been tested on a phone yet. Keep a backup of your `boot` and `dtbo` partitions and use it at your own risk.
 
-Additional requirements are listed below based on patch type
+## What works
 
-## Requirements for backports from mainline Linux: `UPSTREAM:`, `BACKPORT:`
+With the same drivers, in VORTEX:
 
-- If the patch is a cherry-pick from Linux mainline with no changes at all
-    - tag the patch subject with `UPSTREAM:`.
-    - add upstream commit information with a `(cherry picked from commit ...)` line
-    - if applicable, prefer to cherry-pick the commit from the corresponding LTS branch.
-    - append new signature tags (e.g. `Bug:`, `Change-Id:`, etc.) at the end to keep the
-      chronological order.
-    - Example:
-        - if the upstream commit message is
-```
-        important patch from upstream
+- Display at 60 / 90 / 120 Hz (Qualcomm SDE) and Adreno 618 GPU (KGSL)
+- Rear and front cameras, flash and video recording
+- Hardware video decoding and encoding (Venus)
+- Audio, calls, 3.5 mm headphones and Bluetooth audio
+- Wi-Fi, Bluetooth and mobile data
+- NFC, IR blaster, haptics, fingerprint and touch
+- microSD (UHS-I) and USB drives (OTG)
+- Fast charging with Quick Charge 3 chargers
 
-        This is the detailed description of the important patch
+## Known issues
 
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-```
->- then Joe Smith would upload the patch for the common kernel as
-```
-        UPSTREAM: important patch from upstream
+- FM radio and "Ok Google" with the screen off don't work
+- USB-PD chargers without Quick Charge charge at 5 V only
+- Possible echo in speakerphone calls
+- The phone can get warmer than with 4.14 when the camera or the screen is on
+- The Pro Max (sweetin) is untested
 
-        This is the detailed description of the important patch
+## Building
 
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
+Linux x86_64 (Ubuntu 24.04 or similar), about 40 GB free and these packages:
 
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```bash
+sudo apt install git make gcc bc bison flex cpio zip unzip curl python3 libssl-dev libelf-dev libdw-dev gcc-aarch64-linux-gnu
 ```
 
-- If the patch requires any changes from the upstream version, tag the patch with `BACKPORT:`
-instead of `UPSTREAM:`.
-    - use the same tags as `UPSTREAM:`
-    - add comments about the changes under the `(cherry picked from commit ...)` line
-    - Example:
-```
-        BACKPORT: important patch from upstream
-
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        (cherry picked from commit c31e73121f4c1ec41143423ac6ce3ce6dafdcec1)
-        [joe: Resolved minor conflict in drivers/foo/bar.c ]
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
+```bash
+git clone --depth=1 -b sweet-6.18 https://github.com/ELEMENT-vortex/android_kernel_xiaomi_sweet
+cd android_kernel_xiaomi_sweet
+./sweet/toolchain.sh     # AOSP Clang r596125, Rust 1.91.1 and build-tools (~7 GB, once)
+./sweet/firmware.sh      # Adreno firmware from a rooted sweet (adb)
+./sweet/build.sh         # -> out/linux-6.18-sweet-<name>.zip
 ```
 
-## Requirements for other backports: `FROMGIT:`, `FROMLIST:`,
+- `./sweet/build.sh kernel` builds only the kernel image, the modules and the DTB
+- `NAME=my-build ./sweet/build.sh` changes the version name
+- `ROM=miui ./sweet/build.sh` builds the zip for ROMs with a MIUI or HyperOS vendor
+- The GPU firmware belongs to Qualcomm and is not in this repository. Without a phone, copy `a615_zap.*`, `a618_gmu.bin` and `a630_sqe.fw` from `/vendor/firmware` of a sweet ROM into `sweet/firmware/`.
 
-- If the patch has been merged into an upstream maintainer tree, but has not yet
-been merged into Linux mainline
-    - tag the patch subject with `FROMGIT:`
-    - add info on where the patch came from as `(cherry picked from commit <sha1> <repo> <branch>)`.
-This must be a branch on a tree which is normally merged into Linus's tree and is not rebased. For
-example, don't use `linux-next` which is rebased and never directly merged into Linus's tree, but
-you *can* use SHAs from `net` *or* `net-next`, which are merged into Linus's tree at various points
-in the release.
-    - if changes were required, use `BACKPORT: FROMGIT:`
-    - Example:
-        - if the commit message in the maintainer tree is
-```
-        important patch from upstream
+## Installing
 
-        This is the detailed description of the important patch
+1. In OrangeFox or TWRP, back up **Boot** and **DTBO**.
+2. Flash the zip, reboot and wait 5 minutes: the first boot takes longer.
 
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-```
->- then Joe Smith would upload the patch for the common kernel as
-```
-        FROMGIT: important patch from upstream
+To go back, restore your Boot and DTBO backup.
 
-        This is the detailed description of the important patch
+## Layout
 
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
+| Path | Contents |
+|---|---|
+| `arch/arm64/configs/sweet_defconfig` | Kernel configuration |
+| `arch/arm64/boot/dts/qcom/sm7150-xiaomi-sweet-android.dts` | Device tree |
+| `fs/sweet_boot.c`, `security/selinux/sweet_policy.c` | Start the boot services from init, without root |
+| `sweet/build.sh` | Build script |
+| `sweet/ramdisk/` | Early init and the boot services (audio, camera, data, Wi-Fi...) |
+| `sweet/installer/` | Recovery installer (patches the boot image of the ROM) |
+| `sweet/dtbo/` | DTBO source |
+| `sweet/tools/` | Small tools used by the services |
 
-        Bug: 135791357
-        (cherry picked from commit 878a2fd9de10b03d11d2f622250285c7e63deace
-         https://git.kernel.org/pub/scm/linux/kernel/git/foo/bar.git test-branch)
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
+The boot services adapt the vendor image of the ROM, made for 4.14, to this kernel. `init` runs them in the `su` SELinux domain, which every AOSP policy declares: the kernel opens it only to `init`, so apps and the shell get no root from it.
 
+Many options and drivers have the `vx_` or `VORTEX_` prefix. They are the names used in VORTEX, kept so that changes can move between both trees.
 
-- If the patch has been submitted to LKML, but not accepted into any maintainer tree
-    - tag the patch subject with `FROMLIST:`
-    - add a `Link:` tag with a link to the submittal on lore.kernel.org
-    - add a `Bug:` tag with the Android bug (required for patches not accepted into
-a maintainer tree)
-    - if changes were required, use `BACKPORT: FROMLIST:`
-    - Example:
-```
-        FROMLIST: important patch from upstream
+## License
 
-        This is the detailed description of the important patch
-
-        Signed-off-by: Fred Jones <fred.jones@foo.org>
-
-        Bug: 135791357
-        Link: https://lore.kernel.org/lkml/20190619171517.GA17557@someone.com/
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
-
-- If a patch has been submitted to the community, but rejected, do NOT use the
-  `FROMLIST:` tag to try to hide this fact.  Use the `ANDROID:` tag as
-  described below as this must be considered as an Android-specific submission,
-  not an upstream submission as the community will not accept these changes
-  as-is.
-
-## Requirements for Android-specific patches: `ANDROID:`
-
-- If the patch is fixing a bug to Android-specific code
-    - tag the patch subject with `ANDROID:`
-    - add a `Fixes:` tag that cites the patch with the bug
-    - Example:
-```
-        ANDROID: fix android-specific bug in foobar.c
-
-        This is the detailed description of the important fix
-
-        Fixes: 1234abcd2468 ("foobar: add cool feature")
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
-
-- If the patch is a new feature
-    - tag the patch subject with `ANDROID:`
-    - add a `Bug:` tag with the Android bug (required for android-specific features)
-
-## Requirements for revert patches:
-
-- Add a reason for the revert
-- Do not delete or modify the revert information that is generated when using
-`git revert`
-- If modifications have been made after creating the revert, include a list of
-these in the commit message
-- Example:
-```
-        Revert "ANDROID: fix android-specific bug in foobar.c"
-
-        This reverts commit a57a7913f53e34c8a8d905444b126b3316146e69.
-
-        Reason for revert: Breaks a lot of internal tests
-
-        Additional modifications: Resolved merge conflicts
-
-        Bug: 135791357
-        Change-Id: I4caaaa566ea080fa148c5e768bb1a0b6f7201c01
-        Signed-off-by: Joe Smith <joe.smith@foo.org>
-```
+GNU General Public License v2 (see `COPYING`). Each imported driver keeps its own license and copyright headers. The build downloads BusyBox and tinyalsa as source and `magiskboot` from the official Magisk v30.7 release.
