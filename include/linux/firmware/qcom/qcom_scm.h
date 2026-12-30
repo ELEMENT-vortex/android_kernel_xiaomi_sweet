@@ -106,6 +106,7 @@ int qcom_scm_iommu_secure_ptbl_init(u64 addr, u32 size, u32 spare);
 int qcom_scm_iommu_set_cp_pool_size(u32 spare, u32 size);
 int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
 				   u32 cp_nonpixel_start, u32 cp_nonpixel_size);
+bool qcom_scm_assign_mem_available(void);
 int qcom_scm_assign_mem(phys_addr_t mem_addr, size_t mem_sz, u64 *src,
 			const struct qcom_scm_vmperm *newvm,
 			unsigned int dest_cnt);
@@ -116,6 +117,7 @@ int qcom_scm_ocmem_lock(enum qcom_scm_ocmem_client id, u32 offset, u32 size,
 int qcom_scm_ocmem_unlock(enum qcom_scm_ocmem_client id, u32 offset, u32 size);
 
 bool qcom_scm_ice_available(void);
+bool qcom_scm_has_legacy_wrapped_key_support(void);
 int qcom_scm_ice_invalidate_key(u32 index);
 int qcom_scm_ice_set_key(u32 index, const u8 *key, u32 key_size,
 			 enum qcom_scm_ice_cipher cipher, u32 data_unit_size);
@@ -134,6 +136,7 @@ int qcom_scm_hdcp_req(struct qcom_scm_hdcp_req *req, u32 req_cnt, u32 *resp);
 int qcom_scm_iommu_set_pt_format(u32 sec_id, u32 ctx_num, u32 pt_fmt);
 int qcom_scm_qsmmu500_wait_safe_toggle(bool en);
 
+int qcom_scm_lmh_freq_cap(u64 limit_node, u32 node_id, u32 khz, bool on);
 int qcom_scm_lmh_dcvsh(u32 payload_fn, u32 payload_reg, u32 payload_val,
 		       u64 limit_node, u32 node_id, u64 version);
 int qcom_scm_lmh_profile_change(u32 profile_id);
@@ -194,5 +197,10 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 			     u64 *result, u64 *response_type);
 int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 				    u64 *result, u64 *response_type);
+
+/* sweet: raw SCM pass-through and cache maintenance for the downstream qseecom port. */
+int qcom_scm_vortex_raw_call(u32 smc_id, u32 arginfo, const u64 *args,
+			     unsigned int nargs, u64 *res3);
+void qcom_scm_vortex_flush_range(const void *start, const void *end);
 
 #endif

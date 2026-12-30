@@ -4,6 +4,7 @@
  */
 
 #include <linux/arm-smccc.h>
+#include <asm/cacheflush.h>
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/cleanup.h>
@@ -309,14 +310,28 @@ found:
  * Sends a command to the SCM and waits for the command to finish processing.
  * This should *only* be called in pre-emptible context.
  */
+/* sweet DIAG: qcom_scm.vx_trace=1 logs every non-atomic SCM call */
+static bool vx_trace;
+module_param(vx_trace, bool, 0644);
+
 static int qcom_scm_call(struct device *dev, const struct qcom_scm_desc *desc,
 			 struct qcom_scm_res *res)
 {
+	int ret;
+
 	might_sleep();
 	switch (__get_convention()) {
 	case SMC_CONVENTION_ARM_32:
 	case SMC_CONVENTION_ARM_64:
-		return scm_smc_call(dev, desc, res, false);
+		if (vx_trace)
+			pr_err("VXSCM> %x/%x/%x a=%llx %llx cpu=%d %s\n", desc->owner,
+			       desc->svc, desc->cmd, desc->args[0], desc->args[1],
+			       raw_smp_processor_id(), current->comm);
+		ret = scm_smc_call(dev, desc, res, false);
+		if (vx_trace)
+			pr_err("VXSCM< %x/%x/%x ret=%d cpu=%d\n", desc->owner,
+			       desc->svc, desc->cmd, ret, raw_smp_processor_id());
+		return ret;
 	case SMC_CONVENTION_LEGACY:
 		return scm_legacy_call(dev, desc, res);
 	default:
@@ -341,6 +356,9 @@ static int qcom_scm_call_atomic(struct device *dev,
 	switch (__get_convention()) {
 	case SMC_CONVENTION_ARM_32:
 	case SMC_CONVENTION_ARM_64:
+		if (vx_trace)
+			pr_err("VXSCMa %x/%x/%x cpu=%d\n", desc->owner, desc->svc,
+			       desc->cmd, raw_smp_processor_id());
 		return scm_smc_call(dev, desc, res, true);
 	case SMC_CONVENTION_LEGACY:
 		return scm_legacy_call_atomic(dev, desc, res);
@@ -1088,6 +1106,14 @@ static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
 	return ret ? : res.result[0];
 }
 
+bool qcom_scm_assign_mem_available(void)
+{
+	return qcom_scm_is_available() &&
+	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_MP,
+					   QCOM_SCM_MP_ASSIGN);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_assign_mem_available);
+
 /**
  * qcom_scm_assign_mem() - Make a secure call to reassign memory ownership
  * @mem_addr: mem region whose ownership need to be reassigned
@@ -1244,6 +1270,18 @@ bool qcom_scm_ice_available(void)
 					     QCOM_SCM_ES_CONFIG_SET_ICE_KEY);
 }
 EXPORT_SYMBOL_GPL(qcom_scm_ice_available);
+
+/*
+ * Legacy Android uses Keymaster to prepare the wrapped key. The ICE
+ * firmware only needs to program, evict and derive the software secret.
+ */
+bool qcom_scm_has_legacy_wrapped_key_support(void)
+{
+	return qcom_scm_is_available() && qcom_scm_ice_available() &&
+	       __qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_ES,
+					    QCOM_SCM_ES_DERIVE_SW_SECRET);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_has_legacy_wrapped_key_support);
 
 /**
  * qcom_scm_ice_invalidate_key() - Invalidate an inline encryption key
@@ -1774,6 +1812,34 @@ int qcom_scm_lmh_dcvsh(u32 payload_fn, u32 payload_reg, u32 payload_val,
 }
 EXPORT_SYMBOL_GPL(qcom_scm_lmh_dcvsh);
 
+/*
+ * sweet: tope de frecuencia por el hardware de límites (LIMITS_FREQ_CAP del
+ * 4.14): la misma llamada con dos valores, la frecuencia en kHz y si se aplica.
+ */
+int qcom_scm_lmh_freq_cap(u64 limit_node, u32 node_id, u32 khz, bool on)
+{
+	const u32 pide[6] = { 0x54484d4c, 0, 0x46434150, 2, on ? khz : U32_MAX, on };
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_LMH,
+		.cmd = QCOM_SCM_LMH_LIMIT_DCVSH,
+		.arginfo = QCOM_SCM_ARGS(5, QCOM_SCM_RO, QCOM_SCM_VAL, QCOM_SCM_VAL,
+					QCOM_SCM_VAL, QCOM_SCM_VAL),
+		.args[1] = sizeof(pide),
+		.args[2] = limit_node,
+		.args[3] = node_id,
+		.owner = ARM_SMCCC_OWNER_SIP,
+	};
+	u32 *buf __free(qcom_tzmem) = qcom_tzmem_alloc(__scm->mempool, sizeof(pide),
+						       GFP_KERNEL);
+
+	if (!buf)
+		return -ENOMEM;
+	memcpy(buf, pide, sizeof(pide));
+	desc.args[0] = qcom_tzmem_to_phys(buf);
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_lmh_freq_cap);
+
 int qcom_scm_gpu_init_regs(u32 gpu_req)
 {
 	struct qcom_scm_desc desc = {
@@ -1814,10 +1880,56 @@ static int qcom_scm_find_dload_address(struct device *dev, u64 *addr)
 	return 0;
 }
 
+/*
+ * sweet: raw pass-through for the ported downstream qseecom driver.
+ * @smc_id is the downstream TZ_SYSCALL_CREATE_SMC_ID(owner, svc, cmd) value.
+ * Serialised with the mainline QSEECOM call lock.
+ */
+static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
+
+int qcom_scm_vortex_raw_call(u32 smc_id, u32 arginfo, const u64 *args,
+			     unsigned int nargs, u64 *res3)
+{
+	struct qcom_scm_desc desc = {
+		.owner = (smc_id >> 24) & 0x3f,
+		.svc = (smc_id >> 8) & 0xff,
+		.cmd = smc_id & 0xff,
+		.arginfo = arginfo,
+	};
+	struct qcom_scm_res r = {};
+	unsigned int i;
+	int ret;
+
+	if (!__scm)
+		return -EPROBE_DEFER;
+	if (nargs > MAX_QCOM_SCM_ARGS)
+		return -EINVAL;
+	for (i = 0; i < nargs; i++)
+		desc.args[i] = args[i];
+
+	mutex_lock(&qcom_scm_qseecom_call_lock);
+	ret = qcom_scm_call(__scm->dev, &desc, &r);
+	mutex_unlock(&qcom_scm_qseecom_call_lock);
+
+	if (res3) {
+		res3[0] = r.result[0];
+		res3[1] = r.result[1];
+		res3[2] = r.result[2];
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_vortex_raw_call);
+
+/* sweet: clean+invalidate to PoC for buffers shared with TZ (downstream dmac_flush_range). */
+void qcom_scm_vortex_flush_range(const void *start, const void *end)
+{
+	dcache_clean_inval_poc((unsigned long)start, (unsigned long)end);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_vortex_flush_range);
+
 #ifdef CONFIG_QCOM_QSEECOM
 
 /* Lock for QSEECOM SCM call executions */
-static DEFINE_MUTEX(qcom_scm_qseecom_call_lock);
 
 static int __qcom_scm_qseecom_call(const struct qcom_scm_desc *desc,
 				   struct qcom_scm_qseecom_resp *res)

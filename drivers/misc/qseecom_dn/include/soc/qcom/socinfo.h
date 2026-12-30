@@ -1,0 +1,3 @@
+#ifndef __VORTEX_SOCINFO_SHIM_H
+#define __VORTEX_SOCINFO_SHIM_H
+#endif
