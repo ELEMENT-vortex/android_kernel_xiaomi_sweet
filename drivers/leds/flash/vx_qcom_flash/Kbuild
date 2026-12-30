@@ -1,0 +1,3 @@
+# sweet: leds-qcom-flash de mainline como módulo (CONFIG_LEDS_QCOM_FLASH no está en el GKI)
+# Integrado en el kernel con CONFIG_VORTEX_QCOM_FLASH=y; como módulo externo: M=... CONFIG_VORTEX_QCOM_FLASH=m
+obj-$(CONFIG_VORTEX_QCOM_FLASH) += vx_qcom_flash.o
