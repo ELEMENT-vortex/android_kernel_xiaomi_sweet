@@ -1,0 +1,3 @@
+# sweet: driver nq-nci (Qualcomm/NXP, msm-4.14 sm6150) portado a 6.18 como módulo.
+# Crea /dev/nq-nci, que es lo que abre el HAL NFC de NXP del vendor de sweet.
+obj-m += vx_nqnci.o
