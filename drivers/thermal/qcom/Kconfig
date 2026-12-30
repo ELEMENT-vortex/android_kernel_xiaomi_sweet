@@ -42,3 +42,28 @@ config QCOM_LMH
 	  input from temperature and current sensors.  On many newer Qualcomm SoCs
 	  LMh is configured in the firmware and this feature need not be enabled.
 	  However, on certain SoCs like sdm845 LMh has to be configured from kernel.
+
+config VORTEX_BCL
+	bool "sweet: límite de CPU por tensión, corriente y carga de la batería"
+	depends on ARCH_QCOM && THERMAL_OF && CPU_FREQ && POWER_SUPPLY && SPMI
+	help
+	  bcl_pmic5 y bcl_soc del 4.14 para el sweet.
+
+config VORTEX_TMD
+	bool "sweet: límites térmicos del módem por QMI"
+	depends on ARCH_QCOM && THERMAL_OF && QRTR
+	select QCOM_QMI_HELPERS
+	help
+	  qmi_cooling del 4.14: modem_pa, modem_proc... para mi_thermald.
+
+config VORTEX_FRIO
+	bool "sweet: mínimos de tensión con frío"
+	depends on ARCH_QCOM && THERMAL && PM && MODULES
+	help
+	  Zonas *-lowf del 4.14: sube los mínimos por debajo de 5 grados.
+
+config VORTEX_THERMAL_MSG
+	bool "sweet: thermal_message de Xiaomi"
+	depends on THERMAL && CPU_FREQ && VORTEX_PANEL_EVENT
+	help
+	  Buzón en /sys/class/thermal/thermal_message para mi_thermald.

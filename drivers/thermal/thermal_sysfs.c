@@ -17,6 +17,7 @@
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/slab.h>
+#include <linux/soc/qcom/vx_rom.h>
 #include <linux/string.h>
 #include <linux/jiffies.h>
 
@@ -29,7 +30,7 @@ type_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct thermal_zone_device *tz = to_thermal_zone(dev);
 
-	return sysfs_emit(buf, "%s\n", tz->type);
+	return sysfs_emit(buf, "%s\n", vx_rom_zona(tz->type));
 }
 
 static ssize_t

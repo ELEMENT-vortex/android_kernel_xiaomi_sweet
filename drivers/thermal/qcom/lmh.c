@@ -31,6 +31,11 @@
 #define LMH_REG_DCVS_INTR_CLR		0x8
 
 #define LMH_ENABLE_ALGOS		1
+/*
+ * sweet: en el sweet los umbrales y los algoritmos los deja puestos el firmware
+ * (4.14 tampoco los toca): solo se recoge la interrupción para cpufreq.
+ */
+#define LMH_SOLO_IRQ			2
 
 struct lmh_hw_data {
 	void __iomem *base;
@@ -104,6 +109,8 @@ static int lmh_probe(struct platform_device *pdev)
 	unsigned int enable_alg;
 	u32 node_id;
 
+	enable_alg = (uintptr_t)of_device_get_match_data(dev);
+
 	if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
 
@@ -114,6 +121,9 @@ static int lmh_probe(struct platform_device *pdev)
 	lmh_data->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(lmh_data->base))
 		return PTR_ERR(lmh_data->base);
+
+	if (enable_alg == LMH_SOLO_IRQ)
+		goto irq;
 
 	cpu_node = of_parse_phandle(np, "cpus", 0);
 	if (!cpu_node)
@@ -155,8 +165,6 @@ static int lmh_probe(struct platform_device *pdev)
 
 	if (!qcom_scm_lmh_dcvsh_available())
 		return -EINVAL;
-
-	enable_alg = (uintptr_t)of_device_get_match_data(dev);
 
 	if (enable_alg) {
 		ret = qcom_scm_lmh_dcvsh(LMH_SUB_FN_CRNT, LMH_ALGO_MODE_ENABLE, 1,
@@ -210,7 +218,10 @@ static int lmh_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+irq:
 	lmh_data->irq = platform_get_irq(pdev, 0);
+	if (lmh_data->irq < 0)
+		return lmh_data->irq;
 	lmh_data->domain = irq_domain_create_linear(dev_fwnode(dev), 1, &lmh_irq_ops, lmh_data);
 	if (!lmh_data->domain) {
 		dev_err(dev, "Error adding irq_domain\n");
@@ -235,6 +246,7 @@ static const struct of_device_id lmh_table[] = {
 	{ .compatible = "qcom,sc8180x-lmh", },
 	{ .compatible = "qcom,sdm845-lmh", .data = (void *)LMH_ENABLE_ALGOS},
 	{ .compatible = "qcom,sm8150-lmh", },
+	{ .compatible = "qcom,sm7150-lmh", .data = (void *)LMH_SOLO_IRQ},
 	{}
 };
 MODULE_DEVICE_TABLE(of, lmh_table);
@@ -248,6 +260,56 @@ static struct platform_driver lmh_driver = {
 	},
 };
 module_platform_driver(lmh_driver);
+
+/*
+ * sweet, pruebas (root): «0 1209600» pide al hardware un tope en el grupo 0;
+ * «0 0» lo quita. Al cargar la CPU tiene que saltar la interrupción dcvsh.
+ */
+static int vx_tope_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int grupo, khz;
+	int ret;
+
+	if (sscanf(val, "%u %u", &grupo, &khz) != 2 || grupo > 1)
+		return -EINVAL;
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+	ret = qcom_scm_lmh_freq_cap(LMH_NODE_DCVS, grupo ? LMH_CLUSTER1_NODE_ID :
+				    LMH_CLUSTER0_NODE_ID, khz, khz);
+	pr_info("sweet LMh: tope %u kHz en el grupo %u: %d\n", khz, grupo, ret);
+	return ret;
+}
+
+/*
+ * «0 45000» baja el umbral térmico del grupo 0 a 45 °C (dura hasta reiniciar): es
+ * la forma de que salte la interrupción sin calentar el teléfono.
+ */
+static int vx_umbral_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int grupo, t;
+	u32 nodo;
+	int ret;
+
+	if (sscanf(val, "%u %u", &grupo, &t) != 2 || grupo > 1 || t < 20000 || t > 95000)
+		return -EINVAL;
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+	nodo = grupo ? LMH_CLUSTER1_NODE_ID : LMH_CLUSTER0_NODE_ID;
+	ret = qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_ARM_THRESHOLD, t - 5000,
+				 LMH_NODE_DCVS, nodo, 0);
+	ret = ret ?: qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_LOW_THRESHOLD, t - 500,
+					LMH_NODE_DCVS, nodo, 0);
+	ret = ret ?: qcom_scm_lmh_dcvsh(LMH_SUB_FN_THERMAL, LMH_TH_HI_THRESHOLD, t,
+					LMH_NODE_DCVS, nodo, 0);
+	pr_info("sweet LMh: umbral %u m°C en el grupo %u: %d\n", t, grupo, ret);
+	return ret;
+}
+
+static const struct kernel_param_ops vx_umbral_ops = { .set = vx_umbral_set };
+module_param_cb(vx_umbral, &vx_umbral_ops, NULL, 0200);
+
+static const struct kernel_param_ops vx_tope_ops = { .set = vx_tope_set };
+module_param_cb(vx_tope, &vx_tope_ops, NULL, 0200);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("QCOM LMh driver");
