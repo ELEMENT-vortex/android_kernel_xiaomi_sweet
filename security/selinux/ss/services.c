@@ -48,6 +48,7 @@
 #include <linux/audit.h>
 #include <linux/parser.h>
 #include <linux/vmalloc.h>
+#include <linux/sweet_boot.h>
 #include <linux/lsm_hooks.h>
 #include <net/netlabel.h>
 
@@ -2334,7 +2335,7 @@ int security_load_policy(void *data, size_t len,
 	if (rc)
 		goto err_sidtab;
 
-	newpolicy->policydb.len = len;
+	newpolicy->policydb.len = len + sweet_policy_fixup(&newpolicy->policydb);
 	rc = selinux_set_mapping(&newpolicy->policydb, secclass_map,
 				&newpolicy->map);
 	if (rc)

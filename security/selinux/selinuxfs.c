@@ -31,6 +31,7 @@
 #include <linux/audit.h>
 #include <linux/uaccess.h>
 #include <linux/kobject.h>
+#include <linux/sweet_boot.h>
 #include <linux/ctype.h>
 
 /* selinuxfs pseudo filesystem for exporting the security policy API.
@@ -602,6 +603,8 @@ static ssize_t sel_write_load(struct file *file, const char __user *buf,
 
 out_unlock:
 	mutex_unlock(&selinux_state.policy_mutex);
+	if (length == count)
+		sweet_boot_policy_loaded();
 out:
 	vfree(data);
 	return length;
