@@ -69,6 +69,8 @@
 #include <linux/wait_api.h>
 #include <linux/workqueue_api.h>
 #include <linux/livepatch_sched.h>
+#include <linux/delay.h>
+#include <linux/vx_wdog.h>
 
 #ifdef CONFIG_PREEMPT_DYNAMIC
 # ifdef CONFIG_GENERIC_IRQ_ENTRY
@@ -1653,7 +1655,13 @@ static unsigned int __maybe_unused sysctl_sched_uclamp_util_max = SCHED_CAPACITY
  * This knob will not override the system default sched_util_clamp_min defined
  * above.
  */
-unsigned int sysctl_sched_uclamp_util_min_rt_default = SCHED_CAPACITY_SCALE;
+/*
+ * sweet sweet: 0 en lugar de SCHED_CAPACITY_SCALE. Con 1024 cualquier tarea
+ * RT (99 en Android) lleva el cluster a la frecuencia máxima: con la pantalla
+ * apagada los núcleos grandes pasaban 12 de cada 30 s a 2,3 GHz (0,3 s con 0).
+ * Android/Pixel lo deja en 0 desde init; esta ROM no lo hace.
+ */
+unsigned int sysctl_sched_uclamp_util_min_rt_default = 0;
 
 /* All clamps are required to be less or equal than these values */
 static struct uclamp_se uclamp_default[UCLAMP_CNT];
@@ -4583,6 +4591,124 @@ void sched_ttwu_pending(void *arg)
 	WRITE_ONCE(rq->ttwu_pending, 0);
 	rq_unlock_irqrestore(rq, &rf);
 }
+
+#ifdef CONFIG_VORTEX_WDOG
+/*
+ * sweet: rescate de un núcleo colgado, de los que no atienden ni interrupciones.
+ * Lo que esperaba turno en él no corre nunca, y si es el hilo que atiende el disco
+ * se para con él todo el teléfono. Lo pide el guardián (drivers/watchdog/vx_wdog.c)
+ * después de quitarlo de cpu_active, para que no le llegue nada más.
+ */
+static int vx_sched_destino(struct task_struct *p)
+{
+	int cpu;
+
+	if (kthread_is_per_cpu(p) || is_migration_disabled(p))
+		return -1;
+	cpu = cpumask_any_and_distribute(p->cpus_ptr, cpu_active_mask);
+	if (cpu < nr_cpu_ids)
+		return cpu;
+	/* solo podía ir a ese: el hilo de una de sus interrupciones, a cualquier otro */
+	return p->flags & PF_NO_SETAFFINITY ? -1 : select_fallback_rq(task_cpu(p), p);
+}
+
+/* Esperaba turno en su cola. */
+static bool vx_sched_muda(struct rq *rq, struct task_struct *p)
+{
+	struct rq *otra = rq;
+	struct rq_flags rf;
+	int cpu;
+
+	/* este cerrojo sí puede tenerlo el colgado, si la estaba despertando */
+	if (!raw_spin_trylock_irqsave(&p->pi_lock, rf.flags))
+		return false;
+	rq_lock(rq, &rf);
+	if (task_rq(p) == rq && task_on_rq_queued(p) && !task_on_cpu(rq, p) &&
+	    !task_current_donor(rq, p)) {
+		update_rq_clock(rq);
+		cpu = vx_sched_destino(p);
+		if (cpu >= 0)
+			otra = __migrate_task(rq, &rf, p, cpu);
+	}
+	rq_unlock(otra, &rf);
+	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+	return otra != rq;
+}
+
+/* Otro núcleo le mandó despertarla y no llegó a su cola (vx_smp_rescata). */
+bool vx_sched_despierta(struct task_struct *p)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+	int cpu;
+
+	/* on_cpu: la estaba soltando cuando se colgó y sigue en su pila */
+	if (smp_load_acquire(&p->on_cpu) ||
+	    !raw_spin_trylock_irqsave(&p->pi_lock, rf.flags))
+		goto queda;
+	cpu = vx_sched_destino(p);
+	if (cpu < 0) {
+		raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+		goto queda;
+	}
+	/* lo que hace try_to_wake_up() al cambiarla de núcleo, si no la cambió ya */
+	if (!p->sched_remote_wakeup) {
+		if (p->in_iowait) {
+			delayacct_blkio_end(p);
+			atomic_dec(&task_rq(p)->nr_iowait);
+		}
+		psi_ttwu_dequeue(p);
+	}
+	get_task_struct(p);	/* en cuanto se suelte puede correr y terminar */
+	set_task_cpu(p, cpu);
+	rq = cpu_rq(cpu);
+	rq_lock(rq, &rf);
+	update_rq_clock(rq);
+	ttwu_do_activate(rq, p, WF_MIGRATED, &rf);
+	rq_unlock(rq, &rf);
+	raw_spin_unlock_irqrestore(&p->pi_lock, rf.flags);
+	activate_blocked_waiters(rq, p, WF_MIGRATED);
+	put_task_struct(p);
+	return true;
+queda:
+	/* vuelve a su lista: ese núcleo sigue teniendo algo que despertar */
+	WRITE_ONCE(task_rq(p)->ttwu_pending, 1);
+	return false;
+}
+
+/* Cuántas ha sacado. -EBUSY: se colgó con su cola cogida y no se puede tocar. */
+int vx_sched_rescata(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+	struct task_struct *g, *p;
+	unsigned long flags;
+	bool libre = false;
+	int i, n;
+
+	/* los demás la sueltan enseguida; si no se suelta, es el colgado */
+	for (i = 0; !libre; i++) {
+		if (i == 100)
+			return -EBUSY;
+		local_irq_save(flags);
+		libre = raw_spin_rq_trylock(rq);
+		if (libre)
+			raw_spin_rq_unlock(rq);
+		local_irq_restore(flags);
+		if (!libre)
+			udelay(10);
+	}
+
+	WRITE_ONCE(rq->ttwu_pending, 0);
+	n = vx_smp_rescata(cpu);
+	rcu_read_lock();
+	for_each_process_thread(g, p) {
+		if (task_cpu(p) == cpu && task_on_rq_queued(p) && !task_on_cpu(rq, p))
+			n += vx_sched_muda(rq, p);
+	}
+	rcu_read_unlock();
+	return n;
+}
+#endif /* CONFIG_VORTEX_WDOG */
 
 /*
  * Prepare the scene for sending an IPI for a remote smp_call

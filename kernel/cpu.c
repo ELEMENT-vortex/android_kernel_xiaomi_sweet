@@ -1514,8 +1514,25 @@ static int cpu_down(unsigned int cpu, enum cpuhp_state target)
  *
  * Return: %0 on success or a negative errno code
  */
+/*
+ * sweet (sweet): el vendor MIUI arranca mi_thermald en «on boot» y este apaga
+ * cpu6/cpu7 ~2 s por sysfs. Si system_server lee las políticas de cpufreq en
+ * ese momento solo ve la del grupo pequeño y se cae en CpuTimeInStateCollector
+ * («scalingStepToPowerBracketMap is too short»); tras el reinicio blando no se
+ * monta el almacenamiento emulado. En este kernel la suspensión es s2idle y el
+ * límite térmico va por frecuencia: apagar CPUs desde el espacio de usuario
+ * queda bloqueado por defecto (/sys/module/kernel/parameters/vx_cpu_offline_usuario).
+ */
+static bool vx_cpu_offline_usuario;
+core_param(vx_cpu_offline_usuario, vx_cpu_offline_usuario, bool, 0644);
+
 int cpu_device_down(struct device *dev)
 {
+	if (!vx_cpu_offline_usuario) {
+		pr_info_ratelimited("sweet: apagado de cpu%u por %s rechazado\n",
+				    dev->id, current->comm);
+		return -EPERM;
+	}
 	return cpu_down(dev->id, CPUHP_OFFLINE);
 }
 

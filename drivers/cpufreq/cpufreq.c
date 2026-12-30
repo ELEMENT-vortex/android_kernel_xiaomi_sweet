@@ -518,6 +518,16 @@ static unsigned int __resolve_freq(struct cpufreq_policy *policy,
 	return policy->freq_table[idx].frequency;
 }
 
+/*
+ * sweet sweet: el Energy Model marca 300/576 MHz como ineficientes (mismo
+ * coste por trabajo que 768 MHz según el modelo) y schedutil se los salta.
+ * Con 1 (por defecto) se usan todas las frecuencias de la tabla: menos
+ * potencia instantánea y menos calor con carga ligera. Se puede cambiar en
+ * caliente: /sys/module/cpufreq/parameters/vx_todas_las_freq
+ */
+static bool vx_todas_las_freq = true;
+module_param(vx_todas_las_freq, bool, 0644);
+
 /**
  * cpufreq_driver_resolve_freq - Map a target frequency to a driver-supported
  * one.
@@ -547,7 +557,8 @@ unsigned int cpufreq_driver_resolve_freq(struct cpufreq_policy *policy,
 		min = max;
 
 	policy->cached_target_freq = __resolve_freq(policy, target_freq, min, max,
-						    CPUFREQ_RELATION_LE,
+						    vx_todas_las_freq ? CPUFREQ_RELATION_L :
+									CPUFREQ_RELATION_LE,
 						    &policy->cached_resolved_idx);
 	return policy->cached_target_freq;
 }

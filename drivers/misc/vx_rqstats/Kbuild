@@ -1,0 +1,2 @@
+# Integrado en el kernel con CONFIG_VORTEX_RQSTATS=y; como módulo externo: M=... CONFIG_VORTEX_RQSTATS=m
+obj-$(CONFIG_VORTEX_RQSTATS) += vx_rqstats.o

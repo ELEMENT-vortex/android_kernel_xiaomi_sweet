@@ -1199,6 +1199,10 @@ config UCLAMP_TASK_GROUP
 
 	  If in doubt, say N.
 
+config VORTEX_SCHEDTUNE_STUB
+	bool "sweet: compatibility schedtune cgroup v1 controller (stores values only)"
+	default n
+
 config CGROUP_PIDS
 	bool "PIDs controller"
 	help

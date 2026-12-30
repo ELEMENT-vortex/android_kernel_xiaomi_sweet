@@ -170,8 +170,13 @@ static unsigned int __qcom_cpufreq_hw_get(struct cpufreq_policy *policy)
 
 	data = policy->driver_data;
 
+	/*
+	 * sweet: sin límite, el registro de LMh lee por encima del máximo
+	 * (2995 MHz en el sweet): la frecuencia es la menor de las dos.
+	 */
 	if (data->throttle_irq >= 0)
-		return qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ;
+		return min_t(unsigned long, qcom_lmh_get_throttle_freq(data) / HZ_PER_KHZ,
+			     qcom_cpufreq_get_freq(policy));
 
 	return qcom_cpufreq_get_freq(policy);
 }
@@ -449,8 +454,13 @@ static int qcom_cpufreq_hw_lmh_init(struct cpufreq_policy *policy, int index)
 	INIT_DEFERRABLE_WORK(&data->throttle_work, qcom_lmh_dcvs_poll);
 
 	snprintf(data->irq_name, sizeof(data->irq_name), "dcvsh-irq-%u", policy->cpu);
-	ret = request_threaded_irq(data->throttle_irq, NULL, qcom_lmh_dcvs_handle_irq,
-				   IRQF_ONESHOT | IRQF_NO_AUTOEN, data->irq_name, data);
+	/*
+	 * sweet: la línea es de nivel y solo calla al desactivarla. Con un hilo,
+	 * la del grupo 1 se repetía en el mismo núcleo sin dejarle correr: 100.000
+	 * interrupciones seguidas y «nobody cared». Nada de lo que hace duerme.
+	 */
+	ret = request_irq(data->throttle_irq, qcom_lmh_dcvs_handle_irq,
+			  IRQF_NO_AUTOEN, data->irq_name, data);
 	if (ret) {
 		dev_err(&pdev->dev, "Error registering %s: %d\n", data->irq_name, ret);
 		return 0;
