@@ -429,6 +429,40 @@ config TOUCHSCREEN_GOODIX_BERLIN_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called goodix_berlin_spi.
 
+config TOUCHSCREEN_VX_XIAOMI
+	tristate
+	help
+	  Interfaz táctil de Xiaomi: /dev/xiaomi-touch y
+	  /sys/class/touch/touch_dev. La activa el driver del chip.
+
+config TOUCHSCREEN_VX_FT3658U
+	tristate "sweet: táctil FocalTech FT3658U (segundo táctil del sweet)"
+	depends on I2C && POWER_SUPPLY
+	select REGMAP_I2C
+	select TOUCHSCREEN_VX_XIAOMI
+	select VORTEX_PANEL_EVENT
+	default TOUCHSCREEN_GOODIX_GTX8
+	help
+	  Redmi Note 10 Pro con táctil FocalTech. Solo actúa si no hay Goodix.
+
+config TOUCHSCREEN_GOODIX_GTX8
+	tristate "Goodix GTX8 touchscreen"
+	depends on I2C
+	depends on POWER_SUPPLY
+	select REGMAP_I2C
+	select TOUCHSCREEN_VX_XIAOMI
+	select VORTEX_PANEL_EVENT
+	help
+	  Say Y here if you have a Goodix GTX8 IC connected to
+	  your system via I2C. This driver supports Normandy and
+	  Yellowstone ICs like the GT9886 and GT9896.
+	  They are commonly found in mobile phones.
+
+	  if unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called goodix_gtx8.
+
 config TOUCHSCREEN_HIDEEP
 	tristate "HiDeep Touch IC"
 	depends on I2C
