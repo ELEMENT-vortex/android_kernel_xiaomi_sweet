@@ -1,0 +1,178 @@
+#!/sbin/sh
+# Linux 6.18 para sweet (SWEET_VERSION) — instalador para recovery (OrangeFox/TWRP)
+# Escribe boot (kernel 6.18 + DTB + ramdisk de la ROM con los drivers) y dtbo.
+# Antes respalda boot y dtbo en /sdcard/sweet-618/respaldo.
+OUTFD=/proc/self/fd/$2
+ZIPFILE=$3
+ui_print() { echo "ui_print $1" > $OUTFD; echo "ui_print" > $OUTFD; }
+# Idioma: español si el teléfono está en español; si no, inglés. El recovery no lo
+# sabe: se lee de los ajustes que Android guarda en /data.
+mount /data 2>/dev/null
+IDI=$(getprop persist.sys.locale)
+[ -n "$IDI" ] || IDI=$(cat /data/property/persistent_properties 2>/dev/null | tr -cs 'A-Za-z0-9._-' '\n' | grep -A1 -x 'persist.sys.locale' | tail -n 1)
+di() { case "$IDI" in es*) ui_print "$1" ;; *) ui_print "$2" ;; esac; }
+# paso N "qué hace" "what it does"
+paso() { ui_print " "; di "[$1/5] $2" "[$1/5] $3"; }
+ESCRITO=
+abort() {
+  ui_print " "; di "ERROR: $1" "ERROR: $2"
+  [ -n "$ESCRITO" ] || di "No se ha escrito nada en el teléfono." "Nothing was written to the phone."
+  exit 1
+}
+
+ui_print " "
+ui_print "Linux 6.18 - Redmi Note 10 Pro (sweet)"
+di "Versión SWEET_VERSION, sin root" "Version SWEET_VERSION, no root"
+ROMZ=$(unzip -p "$ZIPFILE" carga/rom 2>/dev/null)
+case "$ROMZ" in
+  miui) di "Para MIUI, HyperOS y ports con vendor MIUI" "For MIUI, HyperOS and MIUI-vendor ports" ;;
+  *) ROMZ=aosp; di "Para ROMs AOSP y ports con vendor AOSP" "For AOSP ROMs and AOSP-vendor ports" ;;
+esac
+ui_print "-------------------------------------------------"
+di "Cambia el kernel (boot) y su dtbo. No borra apps," "It replaces the kernel (boot) and its dtbo. Your"
+di "fotos ni ajustes." "apps, photos and settings are not touched."
+
+# 1. Dispositivo
+paso 1 "Mirando el modelo y el tipo de ROM..." "Checking the phone model and ROM type..."
+DEV=""
+for p in ro.product.device ro.build.product ro.product.vendor.device ro.boot.hwname; do
+  v=$(getprop $p); [ -n "$v" ] && DEV="$DEV $v"
+done
+case "$DEV" in
+  *sweet*) ;;
+  *) abort "este zip es solo para Redmi Note 10 Pro (sweet/sweetin). Detectado:$DEV" "this zip is only for Redmi Note 10 Pro (sweet/sweetin). Found:$DEV" ;;
+esac
+case "$DEV" in
+  *sweetin*) di "AVISO: sweetin (Pro Max) no está probado; la cámara de 108 MP puede no funcionar." "WARNING: sweetin (Pro Max) is untested; the 108 MP camera may not work." ;;
+esac
+[ -n "$(getprop ro.boot.slot_suffix)" ] && abort "dispositivo A/B inesperado" "unexpected A/B device"
+
+BOOT=/dev/block/by-name/boot; DTBO=/dev/block/by-name/dtbo
+[ -b $BOOT ] || BOOT=/dev/block/bootdevice/by-name/boot
+[ -b $DTBO ] || DTBO=/dev/block/bootdevice/by-name/dtbo
+[ -b $BOOT ] && [ -b $DTBO ] || abort "no encuentro las particiones boot/dtbo" "boot/dtbo partitions not found"
+
+# 1b. Tipo de ROM: hay un zip para AOSP y otro para MIUI. Decide el vendor (sus
+#     servicios son los que usan los nodos de Xiaomi), no el sistema: un port de
+#     ColorOS sobre vendor AOSP va con el de AOSP. Solo MIUI/HyperOS en el sistema
+#     pide el de MIUI con cualquier vendor. Se leen las particiones en solo
+#     lectura; si no se puede, no se dice nada. Solo avisa.
+ROMT=""; VXM=/tmp/vx618-m; mkdir -p $VXM
+mira() { # partición y prueba; la prueba se hace dentro de la partición
+  mount -o ro /dev/block/mapper/$1 $VXM 2>/dev/null || return 2
+  ( cd $VXM && eval "$2" ); r=$?
+  umount $VXM 2>/dev/null; return $r
+}
+VPM='[ -e bin/batteryd ] || [ -e "bin/hw/vendor.xiaomi.hardware.micharge@1.0-service" ] || [ -e lib64/hw/power.qcom.so ]'
+mira vendor "$VPM"; case $? in 0) ROMT=miui ;; 1) ROMT=aosp ;; esac
+for p in system system_ext product mi_ext; do
+  [ "$ROMT" = miui ] && break
+  mira $p 'cat system/build.prop etc/build.prop build.prop 2>/dev/null | grep -qE "^ro\.(miui\.ui|mi\.os)\.version"' && ROMT=miui
+done
+rmdir $VXM 2>/dev/null
+if [ -n "$ROMT" ] && [ $ROMT != $ROMZ ]; then
+  di "AVISO: tu ROM parece $ROMT y este zip es el de $ROMZ." "WARNING: your ROM looks like $ROMT, this zip is for $ROMZ."
+  di "  Puede arrancar, pero usa el otro zip para tener todo." "  It may boot, but use the other zip to get everything."
+elif [ -n "$ROMT" ]; then
+  di "- Modelo y tipo de ROM correctos" "- Phone model and ROM type are OK"
+else
+  di "- Modelo correcto; no pude ver el tipo de ROM. Este zip es para $ROMZ" "- Phone model is OK; could not read the ROM type. This zip is for $ROMZ"
+fi
+
+# 2. Archivos del zip
+paso 2 "Comprobando que el zip no esté dañado..." "Checking that the zip is not damaged..."
+T=/tmp/vx618; rm -rf $T; mkdir -p $T; cd $T
+unzip -o "$ZIPFILE" 'tools/*' 'carga/*' SHA256SUMS -d $T >/dev/null 2>&1 || abort "no puedo extraer el zip" "cannot extract the zip"
+sha256sum -c SHA256SUMS >/dev/null 2>&1 || abort "el zip está dañado (SHA256 no coincide): descárgalo otra vez" "the zip is damaged (SHA256 mismatch): download it again"
+chmod 755 tools/*
+MB=$T/tools/magiskboot
+
+# 3. Respaldo automático (red de seguridad: cada tester hace además el suyo).
+#    Si no se puede guardar, avisa y sigue.
+paso 3 "Guardando copia de tu boot y dtbo actuales, para poder volver atrás..." "Saving a copy of your current boot and dtbo, so you can go back..."
+dd if=$BOOT of=$T/boot-actual.img bs=4M 2>/dev/null || abort "no puedo leer boot" "cannot read boot"
+dd if=$DTBO of=$T/dtbo-actual.img bs=4M 2>/dev/null || abort "no puedo leer dtbo" "cannot read dtbo"
+$MB unpack $T/boot-actual.img > $T/unpack.txt 2>&1
+SD=/data/media/0; [ -d $SD ] || SD=/sdcard
+R=$SD/sweet-618/respaldo
+RV=$SD/VORTEX-618/respaldo
+sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+# El dtbo del 6.18 no sirve de «original»: con él, el 4.14 de la ROM no arranca.
+# Pasa al reinstalar la ROM, que cambia el boot pero puede dejar el dtbo.
+# Entonces se busca el original en los respaldos anteriores (el más nuevo).
+DN=$(sha $T/carga/dtbo.img)
+dtbo_original() {
+  DO=$T/dtbo-actual.img
+  [ "$(sha $DO)" = "$DN" ] || return 0
+  for f in $R/dtbo-original.img $(ls -d $R/anterior-* 2>/dev/null | sort -r | sed 's|$|/dtbo-original.img|') $RV/dtbo-original.img; do
+    [ -s $f ] && [ "$(sha $f)" != "$DN" ] && { cp $f $T/dtbo-original.img && DO=$T/dtbo-original.img && return 0; }
+  done
+  DO=""; return 0
+}
+RZ=""
+respaldo() {
+  [ -d $SD ] || { RZ="no existe $SD (¿/data sin montar?)"; RE="$SD not found (/data not mounted?)"; return 1; }
+  mkdir -p $R || { RZ="no se puede escribir en $SD (¿almacenamiento cifrado?)"; RE="cannot write to $SD (encrypted storage?)"; return 1; }
+  dtbo_original
+  if [ -f $R/boot-original.img ]; then
+    A=$R/anterior-$(date +%Y%m%d-%H%M%S); mkdir -p $A
+    mv $R/*.img $R/*.sha256 $R/info.txt $A/ 2>/dev/null
+    di "- Copia anterior movida a ${A##*/}" "- Previous copy moved to ${A##*/}"
+  fi
+  cp $T/boot-actual.img $R/boot-original.img || { RZ="no se pudo copiar boot (¿sin espacio?)"; RE="could not copy boot (no space left?)"; return 1; }
+  if [ -n "$DO" ]; then
+    cp $DO $R/dtbo-original.img || return 1
+    [ $DO = $T/dtbo-actual.img ] || di "- dtbo original recuperado de una copia anterior" "- Original dtbo recovered from an older copy"
+    ( cd $R && sha256sum boot-original.img dtbo-original.img > respaldo.sha256 ) || return 1
+  else
+    ( cd $R && sha256sum boot-original.img > respaldo.sha256 ) || return 1
+    di "- AVISO: el dtbo actual ya es el del 6.18 y no hay copia" "- WARNING: the current dtbo is already the 6.18 one and there is"
+    di "  del original. Para volver atrás necesitarás el dtbo de tu ROM." "  no copy of the original. To go back you need your ROM's dtbo."
+  fi
+  OSV=$(sed -nE 's/^OS_VERSION *\[(.*)\]/\1/p' $T/unpack.txt); OSP=$(sed -nE 's/^OS_PATCH_LEVEL *\[(.*)\]/\1/p' $T/unpack.txt)
+  { echo "fecha: $(date)"; echo "boot de la ROM: Android $OSV, parche $OSP"; } > $R/info.txt
+  ( cd $R && sha256sum -c respaldo.sha256 >/dev/null 2>&1 )
+}
+if $MB cpio ramdisk.cpio "exists vortex/.vx618" 2>/dev/null; then
+  di "- Ya tenías un kernel 6.18: se conserva la copia de tu kernel original" "- A 6.18 kernel was already installed: the copy of your original kernel is kept"
+  if [ -f $R/boot-original.img ]; then di "  Está en sweet-618/respaldo" "  It is in sweet-618/respaldo"
+  elif [ -f $RV/boot-original.img ]; then di "  Está en VORTEX-618/respaldo" "  It is in VORTEX-618/respaldo"
+  else
+    di "  AVISO: no hay ninguna copia guardada." "  WARNING: there is no saved copy."
+    di "  Para volver atrás usa tu propia copia de boot y dtbo." "  To go back, use your own backup of boot and dtbo."
+  fi
+elif respaldo; then
+  di "- Copia guardada en sweet-618/respaldo" "- Copy saved in sweet-618/respaldo"
+else
+  di "- AVISO: no se pudo guardar la copia automática" "- WARNING: the automatic copy could not be saved"
+  [ -n "$RZ" ] && di "  motivo: $RZ" "  reason: $RE"
+  di "  Para volver atrás usa tu propia copia de boot y dtbo." "  To go back, use your own backup of boot and dtbo."
+fi
+rm -f kernel kernel_dtb ramdisk.cpio dtb second extra recovery_dtbo header
+
+# 4. Boot nuevo
+paso 4 "Preparando el boot nuevo: kernel 6.18 y drivers sobre el arranque de tu ROM..." "Building the new boot: 6.18 kernel and drivers on top of your ROM's own boot..."
+mkdir -p $SD/sweet-618 2>/dev/null
+sh $T/tools/patch-boot.sh $T/boot-actual.img $T/carga $T/boot-nuevo.img $MB > $T/parche.log 2>&1 || { cat $T/parche.log > $SD/sweet-618/parche-error.log; abort "no se pudo preparar el boot. Envía sweet-618/parche-error.log" "the new boot could not be built. Send sweet-618/parche-error.log"; }
+grep -q "SELinux permisivo" $T/parche.log && di "- Esta ROM pide SELinux permisivo: se respeta" "- This ROM asks for permissive SELinux: kept as is"
+TAM=$(blockdev --getsize64 $BOOT 2>/dev/null)
+NB=$(wc -c < $T/boot-nuevo.img)
+[ -n "$TAM" ] && [ "$NB" -le "$TAM" ] || abort "el boot nuevo ($NB bytes) no cabe en la partición ($TAM)" "the new boot ($NB bytes) does not fit in the partition ($TAM)"
+$MB unpack $T/boot-nuevo.img >/dev/null 2>&1 && $MB cpio ramdisk.cpio "exists init.vx-real" >/dev/null 2>&1 || abort "el boot nuevo no pasó la comprobación" "the new boot did not pass the check"
+
+# 5. Escritura
+paso 5 "Escribiendo boot y dtbo. No apagues el teléfono..." "Writing boot and dtbo. Do not turn off the phone..."
+ESCRITO=1
+dd if=$T/boot-nuevo.img of=$BOOT bs=4M 2>/dev/null || abort "falló la escritura de boot: ¡restaura tu copia de boot y dtbo antes de reiniciar!" "writing boot failed: restore your backup of boot and dtbo before rebooting!"
+dd if=$T/carga/dtbo.img of=$DTBO bs=4M 2>/dev/null || { dd if=$T/boot-actual.img of=$BOOT bs=4M 2>/dev/null; abort "falló la escritura de dtbo; boot devuelto a como estaba" "writing dtbo failed; boot was put back as it was"; }
+sync
+cp $T/parche.log $SD/sweet-618/instalacion.log 2>/dev/null
+ui_print " "
+di "LISTO. Qué hacer ahora:" "DONE. What to do now:"
+di "1. Reinicia y ESPERA 5 MINUTOS sin tocar nada. El" "1. Reboot and WAIT 5 MINUTES without touching it. The"
+di "   logo puede durar 1 minuto o más la primera vez." "   logo can stay for 1 minute or more the first time."
+di "2. Este kernel no lleva root." "2. This kernel has no root."
+di "Si NO arranca: vuelve al recovery y restaura tu copia" "If it does NOT boot: go back to recovery and restore"
+di "de boot y dtbo." "your backup of boot and dtbo."
+rm -rf $T
+exit 0

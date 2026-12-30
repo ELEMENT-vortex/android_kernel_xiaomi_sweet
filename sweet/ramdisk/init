@@ -1,0 +1,64 @@
+#!/vortex/busybox sh
+# Early init for the Redmi Note 10 Pro (sweet), Linux 6.18. It runs before
+# Android's: loads the drivers that are modules (modem and DSPs, QSEE, display
+# and GPU), leaves the boot services in devtmpfs and hands over to the init of
+# the ROM, which the installer keeps as /init.vx-real.
+#
+# The /vortex folder and the /init.vx-real name are the ones VORTEX uses, so
+# that either kernel can be installed on top of the other.
+B=/vortex/busybox
+$B mount -t proc proc /proc
+$B mount -t sysfs sysfs /sys
+$B mount -t devtmpfs devtmpfs /dev
+log() { echo "<2>sweet_init: $*" > /dev/kmsg; }
+
+# UFS: wait for its 6 LUNs (up to 30 s)
+n=0
+while [ $n -lt 30 ]; do
+  c=0; for d in sda sdb sdc sdd sde sdf; do [ -b /dev/$d ] && c=$((c+1)); done
+  [ $c -eq 6 ] && break
+  $B sleep 1; n=$((n+1))
+done
+log "SWEET_VERSION: $c/6 UFS disks after ${n}s"
+
+$B sleep 2
+$B insmod /vortex/apcs.ko && log "apcs OK" || log "apcs FAILED"
+$B insmod /vortex/qcom_aoss.ko && log "qcom_aoss OK" || log "qcom_aoss FAILED"
+. /vortex/dsp/probe-modem.sh
+probe_modem || log "modem: not fully loaded; Android goes on"
+$B sleep 1
+if $B insmod /vortex/qseecom_dn.ko ce_hold=0 vx_wd=0 vx_rgn_flush=0; then
+  log "qseecom_dn OK"
+else
+  log "qseecom_dn FAILED rc=$?"
+fi
+$B sleep 1
+
+# Display (SDE) and GPU (KGSL)
+for m in ubwc_config drm_display_helper; do $B insmod /vortex/disp/$m.ko || log "disp $m FAILED"; done
+$B insmod /vortex/msm_drm.ko && log "msm_drm OK" || log "msm_drm FAILED rc=$?"
+$B insmod /vortex/msm_kgsl.ko && log "msm_kgsl OK" || log "msm_kgsl FAILED rc=$?"
+# The GPU starts without IFPC or preemption ("GX is OFF" timeouts with them), at
+# its default level and without nap. The vx_servicios618 service opens the DCVS.
+K=/sys/class/kgsl/kgsl-3d0
+echo 0 > $K/ifpc 2>/dev/null
+for f in $K/dispatch/preemption $K/preemption; do [ -e $f ] && echo 0 > $f; done
+d=$($B cat $K/default_pwrlevel 2>/dev/null)
+if [ -n "$d" ]; then echo $d > $K/max_pwrlevel; echo $d > $K/min_pwrlevel; fi
+echo 1 > $K/force_no_nap 2>/dev/null
+
+# Boot services: devtmpfs keeps them when Android mounts its own /dev. The
+# kernel runs early.sh from there (fs/sweet_boot.c).
+$B rm -rf /dev/.sweet; $B mkdir -p /dev/.sweet/services
+if $B cp -a /vortex/rt/. /dev/.sweet/services/ &&
+   $B cp /vortex/busybox /vortex/early.sh /dev/.sweet/; then
+  $B chmod 755 /dev/.sweet/busybox
+  log "boot services ready"
+else
+  log "cannot copy the boot services"
+fi
+
+$B sleep 2
+log "starting the init of the ROM"
+$B umount /dev; $B umount /sys; $B umount /proc
+exec /init.vx-real "$@"
