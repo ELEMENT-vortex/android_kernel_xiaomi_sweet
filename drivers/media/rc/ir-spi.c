@@ -5,16 +5,24 @@
 // Copyright (c) Andi Shyti <andi@etezian.org>
 
 #include <linux/bits.h>
+#include <linux/compat.h>
 #include <linux/device.h>
 #include <linux/err.h>
+#include <linux/fs.h>
+#include <linux/lirc.h>
 #include <linux/math.h>
+#include <linux/miscdevice.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/soc/qcom/vx_rom.h>
 #include <linux/spi/spi.h>
 #include <linux/string.h>
 #include <linux/types.h>
+#include <linux/uaccess.h>
 
 #include <media/rc-core.h>
 
@@ -33,7 +41,133 @@ struct ir_spi_data {
 	struct rc_dev *rc;
 	struct spi_device *spi;
 	struct regulator *regulator;
+
+	struct miscdevice mi;
+	struct mutex mi_lock;
+	unsigned int mi_abiertos;
+	u32 mi_len;
 };
+
+/*
+ * sweet: /dev/ir_spi, la interfaz de Xiaomi (su drivers/media/rc/ir-spi.c del
+ * 4.14). La HAL de MIUI ya trae la señal hecha, bit a bit a 1,92 MHz y en
+ * palabras de 32 bits: dice cuántos bytes son (LIRC_SET_SEND_MODE) y los escribe
+ * de una vez. Solo con «vortex.miui=1»; en AOSP se usa /dev/lirc0.
+ */
+#define VX_MI_HZ	1920000
+#define VX_MI_MAX	(512 * 1024)	/* 2,2 s de señal */
+
+static int vx_mi_open(struct inode *inode, struct file *file)
+{
+	struct ir_spi_data *idata = container_of(file->private_data, struct ir_spi_data, mi);
+
+	file->private_data = idata;
+	mutex_lock(&idata->mi_lock);
+	idata->mi_abiertos++;
+	mutex_unlock(&idata->mi_lock);
+	return 0;
+}
+
+static int vx_mi_release(struct inode *inode, struct file *file)
+{
+	struct ir_spi_data *idata = file->private_data;
+
+	mutex_lock(&idata->mi_lock);
+	if (!--idata->mi_abiertos)
+		idata->mi_len = 0;
+	mutex_unlock(&idata->mi_lock);
+	return 0;
+}
+
+static long vx_mi_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct ir_spi_data *idata = file->private_data;
+	int ret = 0;
+	u32 len;
+
+	if (cmd != LIRC_SET_SEND_MODE)
+		return -EINVAL;
+	if (get_user(len, (u32 __user *)arg))
+		return -EFAULT;
+	if (len > VX_MI_MAX)
+		return -EINVAL;
+	mutex_lock(&idata->mi_lock);
+	if (idata->mi_len != len && idata->mi_abiertos > 1)
+		ret = -EPERM;
+	else
+		idata->mi_len = len;
+	mutex_unlock(&idata->mi_lock);
+	return ret;
+}
+
+static ssize_t vx_mi_write(struct file *file, const char __user *b, size_t n, loff_t *pos)
+{
+	struct ir_spi_data *idata = file->private_data;
+	struct spi_transfer xfer = {
+		.speed_hz = VX_MI_HZ,
+		.bits_per_word = 32,
+		.len = n,
+	};
+	void *tx;
+	int ret;
+
+	if (!n || n > VX_MI_MAX || n % sizeof(u32))
+		return -EINVAL;
+	tx = memdup_user(b, n);
+	if (IS_ERR(tx))
+		return PTR_ERR(tx);
+	xfer.tx_buf = tx;
+
+	mutex_lock(&idata->mi_lock);
+	if (idata->mi_len && idata->mi_len != n) {
+		ret = -EINVAL;
+		goto fuera;
+	}
+	ret = regulator_enable(idata->regulator);
+	if (ret)
+		goto fuera;
+	ret = spi_sync_transfer(idata->spi, &xfer, 1);
+	if (ret)
+		dev_err(&idata->spi->dev, "sweet MIUI: señal no enviada: %d\n", ret);
+	regulator_disable(idata->regulator);
+fuera:
+	mutex_unlock(&idata->mi_lock);
+	kfree(tx);
+	return ret ? ret : n;
+}
+
+static const struct file_operations vx_mi_fops = {
+	.owner		= THIS_MODULE,
+	.open		= vx_mi_open,
+	.release	= vx_mi_release,
+	.write		= vx_mi_write,
+	.unlocked_ioctl	= vx_mi_ioctl,
+	.compat_ioctl	= compat_ptr_ioctl,
+};
+
+static void vx_mi_fuera(void *mi)
+{
+	misc_deregister(mi);
+}
+
+static int vx_mi_probe(struct ir_spi_data *idata)
+{
+	struct device *dev = &idata->spi->dev;
+	int ret;
+
+	if (!vx_rom_miui)
+		return 0;
+	mutex_init(&idata->mi_lock);
+	idata->mi.minor = MISC_DYNAMIC_MINOR;
+	idata->mi.name = "ir_spi";
+	idata->mi.fops = &vx_mi_fops;
+	idata->mi.parent = dev;
+	idata->mi.mode = 0660;
+	ret = misc_register(&idata->mi);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, vx_mi_fuera, &idata->mi);
+}
 
 static int ir_spi_tx(struct rc_dev *dev, unsigned int *buffer, unsigned int count)
 {
@@ -164,6 +298,10 @@ static int ir_spi_probe(struct spi_device *spi)
 	ir_spi_set_duty_cycle(idata->rc, dc);
 
 	idata->freq = IR_SPI_DEFAULT_FREQUENCY;
+
+	ret = vx_mi_probe(idata);
+	if (ret)
+		dev_err(dev, "sweet MIUI: sin /dev/ir_spi: %d\n", ret);
 
 	return devm_rc_register_device(dev, idata->rc);
 }

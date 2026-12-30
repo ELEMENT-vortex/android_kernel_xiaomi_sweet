@@ -1,0 +1,3 @@
+#ifndef _VX_SOC_QCOM_SUBSYSTEM_NOTIF_H
+#define _VX_SOC_QCOM_SUBSYSTEM_NOTIF_H
+#endif

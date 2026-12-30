@@ -362,6 +362,14 @@ static int get_v4l2_plane32(struct v4l2_plane *p64,
 		.m		= m,
 		.data_offset	= plane32.data_offset,
 	};
+	/*
+	 * sweet (sweet): la HAL c2 de Venus (32 bits) pasa el fd y el
+	 * desplazamiento de cada plano en reserved[0..1] y etiquetas en
+	 * reserved[2..6] (msm_vidc de msm-4.14). El compat de msm-4.14 los
+	 * copiaba; sin ellos el driver recibe búferes vacíos.
+	 */
+	BUILD_BUG_ON(sizeof(p64->reserved) != sizeof(plane32.reserved));
+	memcpy(p64->reserved, plane32.reserved, sizeof(p64->reserved));
 
 	return 0;
 }
@@ -378,6 +386,8 @@ static int put_v4l2_plane32(struct v4l2_plane *p64,
 		.length		= p64->length,
 		.data_offset	= p64->data_offset,
 	};
+	/* sweet: devolver también los campos reservados (ver get_v4l2_plane32) */
+	memcpy(plane32.reserved, p64->reserved, sizeof(plane32.reserved));
 
 	switch (memory) {
 	case V4L2_MEMORY_MMAP:
