@@ -194,6 +194,8 @@ struct mipi_dsi_device {
 	unsigned long hs_rate;
 	unsigned long lp_rate;
 	struct drm_dsc_config *dsc;
+	/* sweet: DSC slices per packet (0 or 1 = one slice per packet) */
+	unsigned int dsc_slice_per_pkt;
 };
 
 /**

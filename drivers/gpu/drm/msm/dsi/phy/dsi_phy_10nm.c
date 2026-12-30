@@ -338,6 +338,7 @@ static int dsi_pll_10nm_vco_prepare(struct clk_hw *hw)
 	struct device *dev = &pll_10nm->phy->pdev->dev;
 	int rc;
 
+	pr_info("VPLL vco_prepare start\n");
 	dsi_pll_enable_pll_bias(pll_10nm);
 	if (pll_10nm->slave)
 		dsi_pll_enable_pll_bias(pll_10nm->slave);
@@ -365,6 +366,7 @@ static int dsi_pll_10nm_vco_prepare(struct clk_hw *hw)
 	}
 
 	pll_10nm->phy->pll_on = true;
+	pr_info("VPLL vco_prepare locked\n");
 
 	dsi_pll_enable_global_clk(pll_10nm);
 	if (pll_10nm->slave)
@@ -387,6 +389,8 @@ static void dsi_pll_disable_sub(struct dsi_pll_10nm *pll)
 static void dsi_pll_10nm_vco_unprepare(struct clk_hw *hw)
 {
 	struct dsi_pll_10nm *pll_10nm = to_pll_10nm(hw);
+
+	pr_info("VPLL vco_unprepare\n");
 
 	/*
 	 * To avoid any stray glitches while abruptly powering down the PLL

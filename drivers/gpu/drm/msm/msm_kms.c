@@ -5,6 +5,7 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/delay.h>
 #include <linux/aperture.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
@@ -260,6 +261,11 @@ void msm_drm_kms_uninit(struct device *dev)
 		kms->funcs->destroy(kms);
 }
 
+/* sweet DIAG: pausar el bind antes/después de retirar el framebuffer del firmware */
+static uint vx_kwait2, vx_kwait2_ms = 35000;
+module_param(vx_kwait2, uint, 0444);
+module_param(vx_kwait2_ms, uint, 0444);
+
 int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
@@ -268,10 +274,18 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	struct drm_crtc *crtc;
 	int ret;
 
+	if (vx_kwait2 == 1) {
+		pr_err("VXKW2 pausa antes de retirar el fb del firmware\n");
+		msleep(vx_kwait2_ms);
+	}
 	/* the fw fb could be anywhere in memory */
 	ret = aperture_remove_all_conflicting_devices(drv->name);
 	if (ret)
 		return ret;
+	if (vx_kwait2 == 2) {
+		pr_err("VXKW2 pausa tras retirar el fb del firmware\n");
+		msleep(vx_kwait2_ms);
+	}
 
 	ret = msm_disp_snapshot_init(ddev);
 	if (ret) {

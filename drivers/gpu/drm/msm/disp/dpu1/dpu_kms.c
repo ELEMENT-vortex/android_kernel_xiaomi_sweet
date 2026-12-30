@@ -9,6 +9,7 @@
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
 
+#include <linux/delay.h>
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
 #include <linux/of_irq.h>
@@ -1139,6 +1140,69 @@ unsigned long dpu_kms_get_clk_rate(struct dpu_kms *dpu_kms, char *clock_name)
 
 #define	DPU_PERF_DEFAULT_MAX_CORE_CLK_RATE	412500000
 
+/*
+ * The bootloader may leave an interface scanning out its splash buffer.
+ * Once msm attaches its own translated IOMMU domain those fetches fault,
+ * the DSI video engine stalls and the first panel prepare times out.
+ * Stop any running timing engine before the domain is attached.
+ */
+/* sweet DIAG: bisecar el init del DPU que choca con el init del TA keymaster */
+static uint vx_kskip;
+module_param(vx_kskip, uint, 0444);
+static int vx_memtype = -1;
+static uint vx_kabort;
+module_param(vx_kabort, uint, 0444);
+static uint vx_kwait, vx_kwait_ms = 35000;
+module_param(vx_kwait, uint, 0444);
+module_param(vx_kwait_ms, uint, 0444);
+#define VXKA(n) do { if (vx_kabort == (n)) { \
+	pr_err("VXKA abortando dpu_kms_hw_init tras la etapa %d\n", (n)); \
+	rc = -ENODEV; goto err_pm_put; } \
+	if (vx_kwait == (n)) { \
+	pr_err("VXKW pausa de %u ms tras la etapa %d\n", vx_kwait_ms, (n)); \
+	msleep(vx_kwait_ms); \
+	pr_err("VXKW sigue tras la etapa %d\n", (n)); } } while (0)
+module_param(vx_memtype, int, 0444);
+
+static void vx_vbif_dump(struct dpu_kms *k, const char *when)
+{
+	void __iomem *v = k->vbif[VBIF_RT];
+	int o;
+
+	if (!v)
+		return;
+	pr_err("VXVB %s ver=%#x amem0=%#x amem1=%#x qos00=%#x qos01=%#x wg=%#x rdlim=%#x wrlim=%#x\n",
+	       when, readl(v), readl(v + 0x160), readl(v + 0x164), readl(v + 0x20),
+	       readl(v + 0x24), readl(v + 0xac), readl(v + 0xd0), readl(v + 0xd4));
+	for (o = 0x550; o < 0x5d0; o += 0x20)
+		pr_err("VXVB %s +%#x: %08x %08x %08x %08x %08x %08x %08x %08x\n", when, o,
+		       readl(v + o), readl(v + o + 4), readl(v + o + 8), readl(v + o + 12),
+		       readl(v + o + 16), readl(v + o + 20), readl(v + o + 24), readl(v + o + 28));
+}
+
+static void _dpu_kms_stop_bootloader_scanout(struct dpu_kms *dpu_kms)
+{
+	const struct dpu_mdss_cfg *cat = dpu_kms->catalog;
+	bool stopped = false;
+	u32 i;
+
+	for (i = 0; i < cat->intf_count; i++) {
+		void __iomem *en = dpu_kms->mmio + cat->intf[i].base;
+
+		if (!(readl_relaxed(en) & 0x1))
+			continue;
+		writel_relaxed(0, en);
+		stopped = true;
+		pr_info("dpu: stopped bootloader scanout on %s\n", cat->intf[i].name);
+	}
+
+	if (stopped) {
+		wmb();
+		/* let the in-flight frame drain (two frames at 60 Hz) */
+		msleep(40);
+	}
+}
+
 static int dpu_kms_hw_init(struct msm_kms *kms)
 {
 	struct dpu_kms *dpu_kms;
@@ -1164,11 +1228,16 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 
 	atomic_set(&dpu_kms->bandwidth_ref, 0);
 
+	if (vx_kwait == 99) {
+		pr_err("VXKW pausa antes de resume\n");
+		msleep(vx_kwait_ms);
+	}
 	rc = pm_runtime_resume_and_get(&dpu_kms->pdev->dev);
 	if (rc < 0)
 		goto error;
 
 	core_rev = readl_relaxed(dpu_kms->mmio + 0x0);
+	VXKA(1);
 
 	pr_info("dpu hardware revision:0x%x\n", core_rev);
 
@@ -1183,11 +1252,17 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 	 * Now we need to read the HW catalog and initialize resources such as
 	 * clocks, regulators, GDSC/MMAGIC, ioremap the register ranges etc
 	 */
+	if (!(vx_kskip & 1))
+		_dpu_kms_stop_bootloader_scanout(dpu_kms);
+	else
+		pr_err("VXKS sin parar el scanout del bootloader\n");
+
 	rc = _dpu_kms_mmu_init(dpu_kms);
 	if (rc) {
 		DPU_ERROR("dpu_kms_mmu_init failed: %d\n", rc);
 		goto err_pm_put;
 	}
+	VXKA(2);
 
 	dpu_kms->mdss = qcom_ubwc_config_get_data();
 	if (IS_ERR(dpu_kms->mdss)) {
@@ -1245,6 +1320,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		DPU_ERROR("failed to init perf %d\n", rc);
 		goto err_pm_put;
 	}
+	VXKA(3);
 
 	/*
 	 * We need to program DP <-> PHY relationship only for SC8180X since it
@@ -1263,6 +1339,7 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		dpu_kms->hw_intr = NULL;
 		goto err_pm_put;
 	}
+	VXKA(4);
 
 	dev->mode_config.min_width = 0;
 	dev->mode_config.min_height = 0;
@@ -1283,8 +1360,20 @@ static int dpu_kms_hw_init(struct msm_kms *kms)
 		DPU_ERROR("modeset init failed: %d\n", rc);
 		goto err_pm_put;
 	}
+	VXKA(5);
 
-	dpu_vbif_init_memtypes(dpu_kms);
+	vx_vbif_dump(dpu_kms, "antes");
+	if (vx_memtype >= 0 && dpu_kms->hw_vbif[VBIF_RT] &&
+	    dpu_kms->hw_vbif[VBIF_RT]->ops.set_mem_type) {
+		for (i = 0; i < dpu_kms->hw_vbif[VBIF_RT]->cap->memtype_count; i++)
+			dpu_kms->hw_vbif[VBIF_RT]->ops.set_mem_type(dpu_kms->hw_vbif[VBIF_RT],
+								 i, vx_memtype);
+		pr_err("VXVB memtype forzado a %d\n", vx_memtype);
+	} else if (!(vx_kskip & 2))
+		dpu_vbif_init_memtypes(dpu_kms);
+	else
+		pr_err("VXKS sin vbif memtypes\n");
+	vx_vbif_dump(dpu_kms, "despues");
 
 	pm_runtime_put_sync(&dpu_kms->pdev->dev);
 
@@ -1399,6 +1488,12 @@ static int dpu_kms_mmap_dpu(struct dpu_kms *dpu_kms)
 	return 0;
 }
 
+static uint vx_pstop;
+module_param(vx_pstop, uint, 0444);
+#define VXPS(n) do { if (vx_pstop == (n)) { \
+	pr_err("VXPS probe del DPU se detiene tras el paso %d\n", (n)); \
+	return -ENODEV; } } while (0)
+
 static int dpu_dev_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1414,6 +1509,7 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dpu_kms->pdev = pdev;
+	VXPS(1);
 
 	ret = devm_pm_opp_set_clkname(dev, "core");
 	if (ret)
@@ -1422,18 +1518,21 @@ static int dpu_dev_probe(struct platform_device *pdev)
 	ret = devm_pm_opp_of_add_table(dev);
 	if (ret && ret != -ENODEV)
 		return dev_err_probe(dev, ret, "invalid OPP table in device tree\n");
+	VXPS(2);
 
 	ret = devm_clk_bulk_get_all(&pdev->dev, &dpu_kms->clocks);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to parse clocks\n");
 
 	dpu_kms->num_clocks = ret;
+	VXPS(3);
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return dev_err_probe(dev, irq, "failed to get irq\n");
 
 	dpu_kms->base.irq = irq;
+	VXPS(4);
 
 	if (of_device_is_compatible(dpu_kms->pdev->dev.of_node, "qcom,mdp5"))
 		ret = dpu_kms_mmap_mdp5(dpu_kms);
@@ -1441,10 +1540,12 @@ static int dpu_dev_probe(struct platform_device *pdev)
 		ret = dpu_kms_mmap_dpu(dpu_kms);
 	if (ret)
 		return ret;
+	VXPS(5);
 
 	ret = dpu_kms_parse_data_bus_icc_path(dpu_kms);
 	if (ret)
 		return ret;
+	VXPS(6);
 
 	return msm_drv_probe(&pdev->dev, dpu_kms_init, &dpu_kms->base);
 }

@@ -260,7 +260,7 @@ static const struct dpu_perf_cfg sm7150_perf_data = {
 	.min_dram_ib = 800000,
 	.min_prefill_lines = 24,
 	.danger_lut_tbl = {0xf, 0xffff, 0x0},
-	.safe_lut_tbl = {0xfff8, 0xf000, 0xffff},
+	.safe_lut_tbl = {0xffff, 0xffff, 0xffff},	/* sweet EXPERIMENT: siempre safe (era 0xfff8, 0xf000, 0xffff) */
 	.qos_lut_tbl = {
 		{
 		.nentry = ARRAY_SIZE(sm8150_qos_linear),

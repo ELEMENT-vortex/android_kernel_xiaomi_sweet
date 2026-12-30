@@ -13,6 +13,7 @@
 #include <linux/irqchip/chained_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#define VSTEP(x) do { pr_info("VSTEP mdss %s\n", x); msleep(300); } while (0)
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
 
@@ -258,7 +259,9 @@ static int msm_mdss_enable(struct msm_mdss *msm_mdss)
 	icc_set_bw(msm_mdss->reg_bus_path, 0,
 		   msm_mdss->reg_bus_bw);
 
+	VSTEP("enable: icc set, clocks");
 	ret = clk_bulk_prepare_enable(msm_mdss->num_clocks, msm_mdss->clocks);
+	VSTEP("enable: clocks on");
 	if (ret) {
 		dev_err(msm_mdss->dev, "clock enable failed, ret:%d\n", ret);
 		return ret;
@@ -400,7 +403,9 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	int ret;
 	int irq;
 
+	VSTEP("before reset");
 	ret = msm_mdss_reset(&pdev->dev);
+	VSTEP("after reset");
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -424,6 +429,7 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 
 	dev_dbg(&pdev->dev, "mapped mdss address space @%p\n", msm_mdss->mmio);
 
+	VSTEP("mmio ok, icc");
 	ret = msm_mdss_parse_data_bus_icc_path(&pdev->dev, msm_mdss);
 	if (ret)
 		return ERR_PTR(ret);
@@ -440,6 +446,7 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	msm_mdss->is_mdp5 = is_mdp5;
 
 	msm_mdss->dev = &pdev->dev;
+	VSTEP("clocks parsed, irq");
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -452,7 +459,9 @@ static struct msm_mdss *msm_mdss_init(struct platform_device *pdev, bool is_mdp5
 	irq_set_chained_handler_and_data(irq, msm_mdss_irq,
 					 msm_mdss);
 
+	VSTEP("irq domain ok, pm_runtime_enable");
 	pm_runtime_enable(&pdev->dev);
+	VSTEP("init done");
 
 	return msm_mdss;
 }
@@ -516,6 +525,7 @@ static int mdss_probe(struct platform_device *pdev)
 	 * Populate the children devices, find the MDP5/DPU node, and then add
 	 * the interfaces to our components list.
 	 */
+	VSTEP("populate children");
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
 	if (ret) {
 		DRM_DEV_ERROR(dev, "failed to populate children devices\n");

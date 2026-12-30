@@ -7,6 +7,9 @@
 #include <linux/adreno-smmu-priv.h>
 #include <linux/io-pgtable.h>
 #include <linux/kmemleak.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
 #include "msm_drv.h"
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
@@ -720,7 +723,44 @@ static const struct msm_mmu_funcs funcs = {
 		.set_stall = msm_iommu_set_stall,
 };
 
-struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+/*
+ * sweet: the bootloader leaves the display engine fetching its splash
+ * buffer. Map that buffer 1:1 (read-only) in the display domain right
+ * after attaching it so the residual fetches do not raise context faults.
+ */
+static bool splash_identity = true;
+module_param(splash_identity, bool, 0444);
+MODULE_PARM_DESC(splash_identity, "Identity-map the bootloader splash buffer in the display IOMMU domain");
+
+static void msm_iommu_map_splash(struct iommu_domain *domain, struct device *dev)
+{
+	struct device_node *rmem, *np;
+	struct resource res;
+	int ret;
+
+	if (!splash_identity)
+		return;
+
+	rmem = of_find_node_by_path("/reserved-memory");
+	if (!rmem)
+		return;
+
+	for_each_child_of_node(rmem, np) {
+		if (!of_node_name_prefix(np, "splash_region") &&
+		    !of_node_name_prefix(np, "cont_splash"))
+			continue;
+		if (of_address_to_resource(np, 0, &res))
+			continue;
+		ret = iommu_map(domain, res.start, res.start,
+				PAGE_ALIGN(resource_size(&res)), IOMMU_READ,
+				GFP_KERNEL);
+		dev_info(dev, "splash %pR identity-mapped: %d\n", &res, ret);
+	}
+	of_node_put(rmem);
+}
+
+static struct msm_mmu *__msm_iommu_new(struct device *dev, unsigned long quirks,
+				       bool disp)
 {
 	struct iommu_domain *domain;
 	struct msm_iommu *iommu;
@@ -753,7 +793,16 @@ struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
 		return ERR_PTR(ret);
 	}
 
+	/* arm-smmu only builds the page tables at attach time */
+	if (disp)
+		msm_iommu_map_splash(domain, dev);
+
 	return &iommu->base;
+}
+
+struct msm_mmu *msm_iommu_new(struct device *dev, unsigned long quirks)
+{
+	return __msm_iommu_new(dev, quirks, false);
 }
 
 struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
@@ -761,7 +810,7 @@ struct msm_mmu *msm_iommu_disp_new(struct device *dev, unsigned long quirks)
 	struct msm_iommu *iommu;
 	struct msm_mmu *mmu;
 
-	mmu = msm_iommu_new(dev, quirks);
+	mmu = __msm_iommu_new(dev, quirks, true);
 	if (IS_ERR(mmu))
 		return mmu;
 

@@ -5,6 +5,7 @@
  * Author: Rob Clark <robdclark@gmail.com>
  */
 
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/fault-inject.h>
 #include <linux/debugfs.h>
@@ -50,6 +51,9 @@ bool dumpstate;
 MODULE_PARM_DESC(dumpstate, "Dump KMS state on errors");
 module_param(dumpstate, bool, 0600);
 
+/* sweet DIAG: ms de pausa antes de ligar los componentes */
+static uint vx_kwait3;
+module_param(vx_kwait3, uint, 0444);
 static bool modeset = true;
 MODULE_PARM_DESC(modeset, "Use kernel modesetting [KMS] (1=on (default), 0=disable)");
 module_param(modeset, bool, 0600);
@@ -151,6 +155,10 @@ static int msm_drm_init(struct device *dev, const struct drm_driver *drv,
 
 	dma_set_max_seg_size(dev, UINT_MAX);
 
+	if (vx_kwait3 && !gpu_ops) {
+		pr_err("VXKW3 pausa antes de component_bind_all\n");
+		msleep(vx_kwait3);
+	}
 	/* Bind all our sub-components: */
 	if (gpu_ops)
 		ret = gpu_ops->bind(dev, dev, NULL);
@@ -1005,17 +1013,29 @@ static const struct of_device_id msm_gpu_match[] = {
 	{ },
 };
 
+static const struct of_device_id msm_gmu_match[] = {
+	{ .compatible = "qcom,adreno-gmu" },
+	{ .compatible = "qcom,adreno-gmu-wrapper" },
+	{ },
+};
+
 static int add_gpu_components(struct device *dev,
 			      struct component_match **matchptr)
 {
-	struct device_node *np;
+	struct device_node *np, *gmu;
 
 	np = of_find_matching_node(NULL, msm_gpu_match);
 	if (!np)
 		return 0;
 
-	if (of_device_is_available(np) && adreno_has_gpu(np))
+	if (of_device_is_available(np) && adreno_has_gpu(np)) {
 		drm_of_component_match_add(dev, matchptr, component_compare_of, np);
+
+		gmu = of_find_matching_node(NULL, msm_gmu_match);
+		if (of_device_is_available(gmu))
+			drm_of_component_match_add(dev, matchptr, component_compare_of, gmu);
+		of_node_put(gmu);
+	}
 
 	of_node_put(np);
 
