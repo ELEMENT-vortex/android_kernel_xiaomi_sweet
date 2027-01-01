@@ -4,7 +4,7 @@ Base source for running Android with Linux **6.18** on the Redmi Note 10 Pro (**
 
 It is the Android Common Kernel `android17-6.18-lts` (Linux 6.18.70) with the device drivers ported to 6.18: display, GPU, camera, video, audio, modem, Wi-Fi, Bluetooth, NFC, IR, haptics, fingerprint, touch, microSD, USB and charging.
 
-This is only the base: **no root** (no FinaSU, KernelSU or SUSFS), no extra apps and no test tools. **VORTEX** is a separate kernel built on top of it, with more changes. If you only want to use a kernel, install VORTEX.
+This is only the base: **no root** (no FinaSU, KernelSU or SUSFS), no extra apps and no test tools. **VORTEX** is a separate kernel built on top of it, with more changes. If you only want to use a kernel, install [VORTEX](https://github.com/ELEMENT-vortex/VORTEX-6.18-sweet-beta/releases).
 
 > **Status: experimental.** The drivers are the ones VORTEX uses. This base without root has been started once on a Redmi Note 10 Pro with a ColorOS 17 port (AOSP vendor), loaded from fastboot and not installed. Keep a backup of your `boot` and `dtbo` partitions and use it at your own risk.
 
