@@ -2,7 +2,7 @@
 
 Base source for running Android with Linux **6.18** on the Redmi Note 10 Pro (**sweet**, Snapdragon 732G / SM7150) instead of the usual 4.14.
 
-It is the Android Common Kernel `android17-6.18-lts` (Linux 6.18.70) with the device drivers ported to 6.18: display, GPU, camera, video, audio, modem, Wi-Fi, Bluetooth, NFC, IR, haptics, fingerprint, touch, microSD, USB and charging.
+It is the Android Common Kernel `android17-6.18-lts` (Linux 6.18.70, [commit 9a2b741e3933](https://android.googlesource.com/kernel/common/+/9a2b741e393318774a1b39b2dbc293e0415e9219)) with the device drivers ported to 6.18: display, GPU, camera, video, audio, modem, Wi-Fi, Bluetooth, NFC, IR, haptics, fingerprint, touch, microSD, USB and charging.
 
 This is only the base: **no root** (no FinaSU, KernelSU or SUSFS), no extra apps and no test tools. **VORTEX** is a separate kernel built on top of it, with more changes. If you only want to use a kernel, install [VORTEX](https://github.com/ELEMENT-vortex/VORTEX-6.18-sweet-beta/releases).
 
@@ -73,6 +73,8 @@ To go back, restore your Boot and DTBO backup.
 | `sweet/tools/` | Small tools used by the services |
 
 The boot services adapt the vendor image of the ROM, made for 4.14, to this kernel. `init` runs them in the `su` SELinux domain, which every AOSP policy declares: the kernel opens it only to `init`, so apps and the shell get no root from it.
+
+The first commit is Google's tree without changes, and the changes for sweet come after it. The older history of Linux is in the repository of the Android Common Kernel.
 
 Many options and drivers have the `vx_` or `VORTEX_` prefix. They are the names used in VORTEX, kept so that changes can move between both trees.
 
