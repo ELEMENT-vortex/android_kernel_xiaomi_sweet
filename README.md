@@ -78,6 +78,10 @@ The first commit is Google's tree without changes, and the changes for sweet com
 
 Many options and drivers have the `vx_` or `VORTEX_` prefix. They are the names used in VORTEX, kept so that changes can move between both trees.
 
+## Credits
+
+If you use this base in your kernel, please credit [ELEMENT-vortex](https://github.com/ELEMENT-vortex) and link to [this repository](https://github.com/ELEMENT-vortex/android_kernel_xiaomi_sweet).
+
 ## License
 
 GNU General Public License v2 (see `COPYING`). Each imported driver keeps its own license and copyright headers. The build downloads BusyBox and tinyalsa as source and `magiskboot` from the official Magisk v30.7 release.
