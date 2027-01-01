@@ -6,9 +6,11 @@ It is the Android Common Kernel `android17-6.18-lts` (Linux 6.18.70) with the de
 
 This is only the base: **no root** (no FinaSU, KernelSU or SUSFS), no extra apps and no test tools. **VORTEX** is a separate kernel built on top of it, with more changes. If you only want to use a kernel, install VORTEX.
 
-> **Status: experimental.** The drivers are the ones VORTEX uses, but this base without root has not been tested on a phone yet. Keep a backup of your `boot` and `dtbo` partitions and use it at your own risk.
+> **Status: experimental.** The drivers are the ones VORTEX uses. This base without root has been started once on a Redmi Note 10 Pro with a ColorOS 17 port (AOSP vendor), loaded from fastboot and not installed. Keep a backup of your `boot` and `dtbo` partitions and use it at your own risk.
 
 ## What works
+
+Checked with this base: start-up, video decoding and encoding, rear and front cameras, sound output, proximity sensor, Wi-Fi, mobile data, microSD and sleep.
 
 With the same drivers, in VORTEX:
 

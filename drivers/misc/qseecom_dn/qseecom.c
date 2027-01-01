@@ -9634,7 +9634,7 @@ module_param(vx_pin, int, 0644);
  * sweet: traza de cada ioctl (comm, pid, cmd, resultado) y espera previa.
  * Restos del diagnóstico del cuelgue de keymaster: antes eran fijos (pr_err
  * y msleep(150) en cada ioctl) y cada llamada a TZ tardaba ~155 ms; las apps
- * que usan Keystore en el hilo principal (p. ej. Yape) acababan en ANR.
+ * que usan Keystore en el hilo principal acababan en ANR.
  */
 static bool vx_ioctl_log;
 module_param(vx_ioctl_log, bool, 0644);
