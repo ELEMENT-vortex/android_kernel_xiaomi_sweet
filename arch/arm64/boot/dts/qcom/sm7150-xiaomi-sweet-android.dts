@@ -9061,19 +9061,17 @@
 			};
 		};
 
-		wcd-capture-dai-link {
-			link-name = "WCD Capture";
-
-			codec {
-				sound-dai = <0x1ec 0x01 0x1ed 0x00 0x1e8 0x00>;
-			};
-
-			platform {
-				sound-dai = <0xe9>;
-			};
+		/*
+		 * VoIP playback has to be PCM 3: some ROMs only look at a fixed
+		 * list of PCMs to tell that there is a call before they start the
+		 * ultrasound proximity sensor.
+		 */
+		mm3-dai-link {
+			link-name = "MultiMedia3";
+			vortex,pcm = <3>;
 
 			cpu {
-				sound-dai = <0xe8 0x78>;
+				sound-dai = <0xe7 0x02>;
 			};
 		};
 
@@ -9101,11 +9099,19 @@
 			};
 		};
 
-		mm3-dai-link {
-			link-name = "MultiMedia3";
+		wcd-capture-dai-link {
+			link-name = "WCD Capture";
+
+			codec {
+				sound-dai = <0x1ec 0x01 0x1ed 0x00 0x1e8 0x00>;
+			};
+
+			platform {
+				sound-dai = <0xe9>;
+			};
 
 			cpu {
-				sound-dai = <0xe7 0x02>;
+				sound-dai = <0xe8 0x78>;
 			};
 		};
 

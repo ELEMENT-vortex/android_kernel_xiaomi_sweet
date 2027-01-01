@@ -42,7 +42,7 @@ fi
 # Rutas del mixer para la tarjeta upstream:
 # - reproducción hacia PRI_MI2S_RX (AW88263S), con un frontend por salida de la
 #   HAL (dts/sweet-audio-fe.dtso): música MultiMedia1 = pcm 0, salida rápida
-#   MultiMedia5 = pcm 5, ULL MultiMedia8 = pcm 6, VoIP MultiMedia3 = pcm 7.
+#   MultiMedia5 = pcm 5, ULL MultiMedia8 = pcm 6, VoIP MultiMedia3 = pcm 7 (o 3).
 #   Antes iban todas al pcm 0: un juego abre dos a la vez (música y efectos),
 #   la segunda daba EBUSY y la HAL, al fallar, apagaba la mezcla de la primera.
 #   El DSP solo tiene 8 sesiones en este driver: MultiMedia10 y 16 de stock
@@ -79,6 +79,8 @@ RUTAS="handset|$(echo $MICS | tr ' ' '|')"
 DT=/proc/device-tree/sound
 if [ -d $DT/mm5-dai-link ]; then
   FE=1 LL=5 ULL=6 VOIP=7 CAP=8
+  # El device tree lo pone en el 3 para que lo vea la proximidad de algunas ROMs
+  [ -e $DT/mm3-dai-link/vortex,pcm ] && VOIP=3
   cat > $W/mezcla.sed <<'FIN'
 s/(WSA_CDC_DMA_RX_0|PRI_MI2S_RX|RX_CDC_DMA_RX_0) Audio Mixer MultiMedia1[1-5]"/\1 Audio Mixer MultiMedia7"/g
 s/(WSA_CDC_DMA_RX_0|PRI_MI2S_RX|RX_CDC_DMA_RX_0) Audio Mixer MultiMedia10"/\1 Audio Mixer MultiMedia3"/g
