@@ -80,7 +80,7 @@ Many options and drivers have the `vx_` or `VORTEX_` prefix. They are the names 
 
 ## Credits
 
-If you use this base in your kernel, please credit [ELEMENT-vortex](https://github.com/ELEMENT-vortex) and link to [this repository](https://github.com/ELEMENT-vortex/android_kernel_xiaomi_sweet).
+If you use this base in your kernel, please credit [ELEMENT-vortex](https://github.com/ELEMENT-vortex) (Telegram: [@Element_0x](https://t.me/Element_0x)) and link to [this repository](https://github.com/ELEMENT-vortex/android_kernel_xiaomi_sweet).
 
 ## License
 
